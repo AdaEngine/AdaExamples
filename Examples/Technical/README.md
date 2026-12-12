@@ -9,6 +9,7 @@ not every technical tool is an editable Studio game project.
 | [Procedural Skeleton](ProceduralSkeleton/README.md) | Explicit AdaScript rig, vertex weights and a walk clip; precompiled builder and interpreted VM |
 | [A2UIForm](A2UIForm/README.md) | Streamed agent forms and native control validation |
 | [AndroidDemo](AndroidDemo/README.md) | Native Android window, input and resource smoke test |
+| [Horde Survival](HordeSurvival/README.md) | Playable sprite stress test and repeatable native profile |
 | [LinuxSmoke](LinuxSmoke/README.md) | Linux X11/Vulkan window and input smoke test |
 | [MovieMaker](MovieMaker/README.md) | Native frame and audio recording |
 | [Navigation](Navigation/README.md) | Navmesh baking, patrol scripting and physics movement |
