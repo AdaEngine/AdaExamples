@@ -12,7 +12,7 @@ struct Options: Encodable, Sendable {
 
     static let populations = [100_000, 200_000]
     #if os(WASI)
-    var enemies = 12_000
+    var enemies = 60_000
     #else
     var enemies = 100_000
     #endif

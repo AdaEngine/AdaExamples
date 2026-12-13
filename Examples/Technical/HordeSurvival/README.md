@@ -22,7 +22,7 @@ The scripted profile prints JSON after 3,900 frames and exits. Use the same opti
 
 ## Export the browser demo
 
-Use Swift 6.3.2 and `swift-6.3.2-RELEASE_wasm`. The browser starts with 12,000 enemies and uses WebGPU. Click the canvas before using the keyboard controls.
+Use Swift 6.3.2 and `swift-6.3.2-RELEASE_wasm`. The browser starts with 60,000 enemies and uses WebGPU. Click the canvas before using the keyboard controls.
 
 ```sh
 cd Examples/Technical/HordeSurvival
