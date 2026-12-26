@@ -1,31 +1,31 @@
-# Zerg Rush · Литейная
+# Zerg Rush · The Foundry
 
-В центре арены стоит печь с вращающимся колесом. Жёлтые скобы у прицела сходятся в такт её работе. Игрок начинает очередь на удар барабана, уходит вбок от ответного рывка и прыгает на галерею за патронами. Если такт пропущен, можно продолжить стрелять. Следующий акцент заработает с новой очередью.
+A wheel turns on the furnace at the center of the arena. Yellow brackets close around the reticle in time with the machinery. Start a burst on the drumbeat, sidestep a charging demon and jump to a catwalk for ammo. Miss a beat and you can keep firing. Start a fresh burst on the next beat to earn the timing bonus again.
 
-## Два маршрута через один завод
+## Two ways through the foundry
 
-В обычном бою игрок проходит четыре волны и охотится на Дирижёра. Гончая сближается для удара когтями, Провидец атакует с воздуха, Страж делает рывок с фланга. Для обхода служат боковые галереи и лестницы. Четыре голубые площадки выбрасывают игрока из окружения.
+In the four-wave fight, the player hunts the Conductor. The Hound closes in with its claws, the Seer attacks from above and the Guardian charges from the flank. Stairs and side catwalks offer alternate routes. Four blue launch pads let the player escape a crowd.
 
-У каждого из четырёх противников свой скелет. При загрузке AdaEngine читает 15 анимаций из файлов GLB. На удар музыки приходится момент контакта когтей, начало рывка или вылет снаряда. Если противник погибает на замахе, он оседает с поднятой рукой, сохраняя позу последнего кадра.
+Each of the four enemies has its own skeleton. AdaEngine reads 15 animations from the GLB files at load time. Claws make contact, charges begin and projectiles leave the caster's hands on the beat. If an enemy dies midway through a swing, it sinks with its arm still raised, preserving the pose from its last frame.
 
-В ночном «Выживании» важно сохранять темп и следить за запасами. После первых волн отряды приходят чаще, здоровье демонов растёт. Голубое освещение оставляет оранжевые сигналы атак заметными в темноте. У двух режимов отдельные рекорды.
+Survival takes place at night. Keeping time and managing supplies become more important as squads arrive more often and enemies gain health after the first few waves. Blue lighting keeps orange attack cues visible in the dark. Each mode tracks its own high score.
 
-## Визуальный ритм
+## Visual rhythm
 
-Наклон клейма повторяется в срезе активной строки и делениях шкалы здоровья. Слева от Дирижёра оставлено тёмное место под крупные команды. В бою пространство у цели освобождается, а здоровье и боезапас уходят к нижним углам. На первом плане остаются точка прицела, скобы такта и краткая оценка попадания.
+The angle of the foundry emblem repeats in the cut edge of the selected menu row and the divisions on the health bar. The title screen leaves a dark area to the Conductor's left for large menu labels. In combat, health and ammo move to the bottom corners to keep the target clear. A dot, two beat brackets and a brief timing verdict stay near the center.
 
-Тон металла задают реальные сканы, параметры PBR и карта освещения литейной. На кромке появляющейся фигуры проступает горячий металл. При победе над противником фигура оседает и рассыпается в пепел. Маска материала, локальный свет, пыль и искры используют один возраст эффекта. Уничтожение обходится без крови.
+Scanned materials, physically based shading and the foundry's lighting map give the metal its color. A rim of hot metal traces each enemy as it appears. Defeated enemies sink and crumble into ash without blood. The material mask, local light, dust and sparks all follow the same effect timer.
 
-## Время и звук
+## Timing and sound
 
-XAudio2 сообщает позицию по числу проигранных сэмплов. Обе композиции идут в темпе 150 BPM. На одну долю приходится 19 200 сэмплов при 48 кГц. Музыка задаёт время выстрела и подсказок. Громкость удара, положение угрозы и звук подбора различимы отдельно. Без устройства остаётся внутренний таймер. Поправку для конкретных наушников можно измерить восьмью нажатиями.
+XAudio2 reports playback position as a count of samples played. Both tracks run at 150 BPM, or 19,200 samples per beat at 48 kHz. The music clock drives shot timing and visual cues. The mix keeps the force of a hit, the direction of a threat and the sound of a pickup distinct. An internal clock takes over when no audio device is available. Eight taps measure the timing offset for a particular headset.
 
-## От симуляции до изображения
+## From simulation to display
 
-1. Player обрабатывает ввод и звук. Arena и Combat рассчитывают перемещение, атаки и счёт.
-2. FoundryWorld обновляет штатные компоненты камеры, моделей, материалов и освещения AdaEngine. Перед извлечением сцены движок сверяет матрицу камеры с окончательным положением её родителя.
-3. RenderWorld принимает согласованный снимок мира. Plumes добавляет частицы в общий список частиц движка. Core3D строит тени и геометрию, обрабатывает отражения, туман, свечение и движение объектов.
-4. На «Деталях» используется полное разрешение сцены. «Быстро» собирает изображение из нескольких кадров при масштабе 75% по каждой оси. Уменьшается разрешение теней, отключаются экранные отражения, объёмный свет и экранное затенение.
-5. Эффект движения работает только в бою. Выдержка меняется по выбору игрока. Прицел, скобы, цифры и меню Visor рисует после цветокоррекции и размытия в полном разрешении окна.
+1. `Player` handles input and audio. `Arena` and `Combat` calculate movement, attacks and scoring.
+2. `FoundryWorld` updates AdaEngine's built-in camera, model, material and lighting components. Before extracting the scene, the engine refreshes the camera matrix using the final pose of its parent.
+3. `RenderWorld` receives a consistent snapshot of the scene. `Plumes` adds particles to the engine's shared particle list. Core3D renders shadows and geometry, then processes reflections, fog, bloom and object motion.
+4. **Detail** renders the scene at full resolution. **Fast** renders at 75% of each dimension and reconstructs the output over several frames. It also lowers shadow resolution and disables screen-space reflections, volumetric lighting and screen-space ambient occlusion.
+5. Motion blur runs only in combat. Players choose the shutter setting. After color grading and blur, `Visor` draws the reticle, beat brackets, numbers and menus at the window's full resolution.
 
-Файл [Validation.md](Validation.md) описывает сборку и воспроизводимые проверки. В [Credits.md](Credits.md) перечислены материалы, музыка и инструменты.
+See the [build and validation guide](Validation.md) for reproducible checks and the [credits](Credits.md) for materials, music and tools.

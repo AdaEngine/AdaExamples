@@ -1,35 +1,37 @@
-# Материалы и инструменты
+# Assets and tools
 
-Геометрия литейной создана на Swift. Модели оружия сделаны в Blender. Сценарий Tools/sculpt.py собирает сцену Tools/IronChoir.blend, экспортирует два ствола и импортирует четырёх анимированных противников.
+The foundry geometry comes from Swift code. Both weapons were modeled in Blender. The `Tools/sculpt.py` script builds the `Tools/IronChoir.blend` scene, exports the two weapons and imports four animated enemies.
 
-Для персонажей использованы предоставленные автором игры модели с исходными текстурами. Скелеты и 15 анимаций подготовлены в Blender. AdaEngine загружает их непосредственно из GLB.
+The game's creator supplied the character models and their original textures. The skeletons and 15 animations were prepared in Blender. AdaEngine loads them directly from the GLB files.
 
-| Персонаж | Файл | Кости | Анимации |
+| Character | File | Bones | Animations |
 | --- | --- | ---: | --- |
-| Гончая | HornedStalker.glb | 27 | Idle, Walk, Run, Attack |
-| Провидец | HoodedReaper.glb | 26 | Hover, Glide, Cast |
-| Страж | RamJuggernaut.glb | 23 | Idle, Walk, Attack, Charge |
-| Дирижёр | FurnaceKnight.glb | 25 | Idle, Walk, Attack, Cast |
+| Hound | HornedStalker.glb | 27 | Idle, Walk, Run, Attack |
+| Seer | HoodedReaper.glb | 26 | Hover, Glide, Cast |
+| Guardian | RamJuggernaut.glb | 23 | Idle, Walk, Attack, Charge |
+| Conductor | FurnaceKnight.glb | 25 | Idle, Walk, Attack, Cast |
 
-Оригинальные инструментальные композиции «Литьё» и «Напор» созданы для проекта через Sound. В игре звучат полные версии длительностью 96 и 76,8 секунды. В звуках механизмов и боя использованы собственный синтез и исходная дорожка шумов Sound. Частота дискретизации 48 кГц, стерео.
+## Music and effects
 
-## Изображения и шрифты
+Sound was used to create two original instrumental tracks for the game. The full versions of *Casting* and *Surge* run for 96 and 76.8 seconds respectively. Machinery and combat effects combine custom synthesis with an original noise track from Sound. All audio is 48 kHz stereo.
 
-Сканы материалов и небесная панорама взяты из [библиотеки Poly Haven с лицензией CC0](https://polyhaven.com/license). Игровые шейдеры меняют масштаб, цвет и освещение. Панорама подготовлена в разрешении 3072 по ширине.
+## Images and fonts
 
-* [Бетонный пол](https://polyhaven.com/a/concrete_floor_damaged_01)
-* [Стены](https://polyhaven.com/a/concrete_wall_004)
-* [Рифлёный металл](https://polyhaven.com/a/metal_plate)
-* [Ржавчина](https://polyhaven.com/a/rusty_metal_04)
-* [Скальная порода](https://polyhaven.com/a/dark_rock_02)
-* [Небо](https://polyhaven.com/a/kloofendal_48d_partly_cloudy_puresky)
+The material scans and sky panorama come from [Poly Haven's CC0 library](https://polyhaven.com/license). The game's shaders adjust their scale, color and lighting. The sky panorama is 3,072 pixels wide.
 
-Для кириллицы и латиницы использован [Oswald](https://github.com/google/fonts/tree/main/ofl/oswald). Условия SIL Open Font License приложены в Assets/Oswald-OFL.txt.
+- [Concrete floor](https://polyhaven.com/a/concrete_floor_damaged_01)
+- [Concrete walls](https://polyhaven.com/a/concrete_wall_004)
+- [Tread plate](https://polyhaven.com/a/metal_plate)
+- [Rust](https://polyhaven.com/a/rusty_metal_04)
+- [Rock](https://polyhaven.com/a/dark_rock_02)
+- [Sky](https://polyhaven.com/a/kloofendal_48d_partly_cloudy_puresky)
 
-## Исполнение
+[Oswald](https://github.com/google/fonts/tree/main/ofl/oswald) supplies the Cyrillic and Latin lettering. The SIL Open Font License is included in `Assets/Oswald-OFL.txt`.
 
-[Swift](https://www.swift.org/about/) 6.3.1 для Windows с библиотеками Foundation и Dispatch. Библиотеки берутся из установленного пакета среды выполнения. Сценарий сборки загружает исходники [AdaEngine](https://github.com/AdaEngine/Ada) в локальный кэш проекта.
+## Runtime and libraries
 
-Тексты уведомлений зависимостей лежат в Play/Notices. Portions of this software are copyright © The FreeType Project (www.freetype.org). All rights reserved. TinyXML-2 by Lee Thomason. Windows, Visual C++ и XAudio2 являются технологиями Microsoft. Для отображения используется SAGA Vulkan.
+The Windows build uses [Swift](https://www.swift.org/about/) 6.3.1 with Foundation and Dispatch. The packaging script copies the libraries from the installed Swift runtime. The build script downloads [AdaEngine](https://github.com/AdaEngine/Ada) into a project-local cache.
 
-В ускоренной сборке использована SAGA из AdaEngine на ревизии `fce0d53d500106a8ab7f58b37d43cc33bba3fa31` с изменениями обработки очереди команд Vulkan. Патч `Tools/SAGA-Vulkan.patch` и сценарий сборки `Tools/Accelerate.ps1` находятся в исходном проекте.
+Dependency notices are in `Play/Notices`. Portions of this software are copyright © The FreeType Project (www.freetype.org). All rights reserved. TinyXML-2 by Lee Thomason. Windows, Visual C++ and XAudio2 are Microsoft technologies. SAGA Vulkan handles rendering.
+
+The accelerated build uses AdaEngine's SAGA dependency at revision `fce0d53d500106a8ab7f58b37d43cc33bba3fa31` with changes to Vulkan command queue processing. The source project includes the patch in `Tools/SAGA-Vulkan.patch` and the build script in `Tools/Accelerate.ps1`.

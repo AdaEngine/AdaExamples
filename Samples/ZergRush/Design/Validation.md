@@ -1,8 +1,8 @@
-# Проверка Zerg Rush
+# Building and validating Zerg Rush
 
-## Сборка для Windows x64
+## Build for Windows x64
 
-Нужны PowerShell 7, Git, Swift 6.3.1 с Windows SDK, инструменты C++ из Visual Studio 2022, Vulkan и аудиоустройство XAudio2. В первый раз потребуется сеть. Открой PowerShell в корне игры.
+Install PowerShell 7, Git, Swift 6.3.1 with the Windows SDK and the Visual Studio 2022 C++ tools. Running the game with sound requires a Vulkan-capable graphics driver and an audio device compatible with XAudio2. The first build needs internet access. Open PowerShell in the game directory.
 
 ```powershell
 .\Build.cmd
@@ -10,15 +10,19 @@ pwsh -NoProfile -File Tools/Package.ps1 -Boost -Build -Zip
 & '.\Zerg Rush.exe'
 ```
 
-Путь к SDK определяет `Tools/Engine.ps1`. Он загружает зафиксированную ревизию Ada в отдельную папку `.local/sdk`. Для работы над движком можно заранее указать абсолютный путь к локальным исходникам в `ADAENGINE_PACKAGE_PATH`. Первая команда собирает вариант с обычной SAGA. Вторая готовит ускоренную сборку, запускной файл и переносимый архив. Можно выполнить только вторую команду. Если распакован готовый архив, средства разработки не нужны.
+`Tools/Engine.ps1` locates the SDK and downloads the pinned AdaEngine revision into `.local/sdk`. To work against a local engine checkout, set `ADAENGINE_PACKAGE_PATH` to its absolute path before building.
 
-Библиотека SAGA закреплена на `fce0d53d500106a8ab7f58b37d43cc33bba3fa31`. Для ускоренной версии сценарий создаёт отдельную копию зависимости под `.local`, накладывает `Tools/SAGA-Vulkan.patch`, сверяет дерево Git и заново проверяет исходники перед сборкой. Исходный пакет, общий кэш SwiftPM и соседние проекты остаются без изменений. При ошибке воспроизведения запусти игру с параметром `--serial`. Он отключает параллельную обработку команд Vulkan в процессе игры.
+The first command builds the game with stock SAGA. The second builds the accelerated version, creates the launcher and packages a portable ZIP. You can skip the first command if you only need the accelerated build. The extracted ZIP runs without development tools.
 
-Если игра запущена, можно заменить ключ `-Zip` на `-ArchiveOnly`. Сборщик обновит переносимый архив и оставит текущую игровую сессию и папку `Play` в покое.
+The project pins SAGA to `fce0d53d500106a8ab7f58b37d43cc33bba3fa31`. For the accelerated build, the script creates a separate copy under `.local`, applies `Tools/SAGA-Vulkan.patch`, verifies the Git tree and checks the sources again before compiling. It leaves the original package, shared SwiftPM cache and neighboring projects untouched.
 
-## Воспроизведение проверок
+If rendering fails, launch the game with `--serial` to disable parallel Vulkan command processing for that session.
 
-В среде Python 3 с установленными зависимостями из `Checks/requirements.txt` выполни команды из корня игры. Для звука и чтения кадров нужна сессия Windows с рабочим столом. Проверка экрана ненадолго переведёт игровое окно в полноэкранный режим.
+To package a build while the game is running, replace `-Zip` with `-ArchiveOnly`. The packager updates the portable archive without touching the current session or the `Play` folder.
+
+## Reproduce the checks
+
+Use Python 3 and run the following commands from the game directory. The first command installs the dependencies listed in `Checks/requirements.txt`. Audio and frame capture require an interactive Windows desktop session. The display check briefly switches the game to fullscreen.
 
 ```powershell
 python -m pip install -r Checks/requirements.txt
@@ -33,13 +37,13 @@ python Checks/display.py queueOff --serial
 python Checks/film.py replay
 ```
 
-`Camera.ps1` проверяет обычную сборку, `Verify.ps1 -Package -Boost` тестирует установленную ускоренную версию. Журналы, изображения и данные каждого прогона хранятся в `.local`. Изображение с отладочной глубиной не используется для оценки качества финального цвета.
+`Camera.ps1` checks the stock build. `Verify.ps1 -Package -Boost` checks the installed accelerated build. Each run stores its logs, images and measurements under `.local`. Use the depth debug view to inspect alignment. Assess final color quality from the color output.
 
-## Что проверяет игра
+## What the checks cover
 
-* `Rules.cmd` запускает симуляцию боя без графики. В наборе 224 маршрута, шесть частот обновления, укрытия, прямые попадания поверх ящика, рассеивание, два прыжка, рывок, площадки, патроны, пауза, обе сложности и «Выживание». Отдельные примеры проверяют калибровку по восьми нажатиям с переходом через границу половины такта.
-* `Clock.cmd` проверяет часы XAudio2, паузу, возобновление, метроном и приоритет настроек Vulkan. `rhythm.py` отправляет нажатия в игровое окно и сопоставляет результат с реальной аудиопозицией.
-* `music.py` проверяет длительность, квантизацию и уровень обеих композиций. В «Литье» 240 долей, в «Напоре» 192, интервал 0,4 секунды. В исходниках игры используются стереофайлы PCM 48 кГц.
-* `input.py`, `profile.py` и `results.py` управляют отдельными тестовыми экземплярами игры. Они проверяют клавиатуру, мышь, сохранение выбора, загрузку старых настроек и выход с экранов победы и поражения.
-* `capture.py` читает клиентскую область игрового окна. `--effects` останавливает сцену на разных стадиях появления и угасания демонов. `meshes.py` проверяет геометрию и подвижные части оружия, а в четырёх GLB-файлах проверяет скелеты, атрибуты вершин, встроенные текстуры и состав анимаций.
-* `film.py` записывает по одному реальному изображению игрового окна на шаг симуляции. Звуковая дорожка собрана из музыки и событий этой партии с сохранением высоты и положения источников. Частота видео 60 кадров в секунду задана при записи. Скорость рендера измеряется отдельно.
+- `Rules.cmd` runs combat simulations without graphics. It covers 224 routes, six update rates, cover, direct hits over a crate, shot spread, double jumps, dashes, launch pads, ammunition, pausing, both difficulty levels and Survival. Separate cases check eight-tap calibration across the half-beat boundary.
+- `Clock.cmd` checks the XAudio2 clock, pause and resume, the metronome and the order in which Vulkan settings take precedence. `rhythm.py` sends input to the game window and compares the result with the actual audio playback position.
+- `music.py` checks the duration, beat alignment and levels of both tracks. *Casting* has 240 beats and *Surge* has 192. The interval is 0.4 seconds. The game sources include 48 kHz stereo PCM files.
+- `input.py`, `profile.py` and `results.py` control separate test instances. They exercise keyboard and mouse input, saved preferences, loading older settings and leaving the victory and defeat screens.
+- `capture.py` reads the client area of the game window. With `--effects`, it freezes the scene at different stages as demons appear and fade. `meshes.py` checks weapon geometry and moving parts. It also checks the skeletons, vertex attributes, embedded textures and animation lists in all four GLB files.
+- `film.py` captures one image from the game window per simulation step. It mixes the music and events from that run while preserving pitch and sound source positions. The recording uses a fixed 60 fps playback rate. Rendering speed is measured separately.
