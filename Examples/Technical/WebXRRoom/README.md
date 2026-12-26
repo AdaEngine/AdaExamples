@@ -14,7 +14,9 @@ Open the player in a headset browser that supports immersive WebXR and WebGPU pr
 
 [OpenXRRoom.swift](OpenXRRoom.swift) defines the lighting, materials, game loop and Spatial AdaUI panel. [RoomHands.swift](RoomHands.swift) renders tracked hands and handles gestures. The same two files run on the native OpenXR host and in the browser.
 
-This is a source example for the experimental Ada XR checkout. Stock Ada releases do not include the WebXR host. The engine provides the WebXRRoom SwiftPM target, browser runtime and export plugin. Use a disposable checkout of Ada with that target and [SAGA with XR presentation](https://github.com/AdaEngine/SAGA/pull/17) next to this repository. Install Swift 6.3.2 and the matching WASM SDK on Linux or WSL.
+This example uses the experimental WebXR host from [Ada #316](https://github.com/AdaEngine/Ada/pull/316) and the presentation API from [SAGA #17](https://github.com/AdaEngine/SAGA/pull/17). Stock Ada releases do not include the host. The engine provides the WebXRRoom SwiftPM target, browser runtime and export plugin.
+
+Install Swift 6.3.2 and the matching WASM SDK on Linux or WSL. For the published version, use disposable sibling checkouts of [Ada at 51667dd](https://github.com/AdaEngine/Ada/tree/51667dd07450ac7ad96aecf2384bf15b728c617e) and [SAGA at 65e8ce1](https://github.com/AdaEngine/SAGA/tree/65e8ce112802073b80d0c3393b6c26b54e61be65).
 
 Run from the root of AdaExamples with the three repositories named AdaExamples, Ada and SAGA. The copy step replaces the sample files in the disposable engine checkout.
 
