@@ -4,7 +4,7 @@ import Foundation
 
 // Build.cmd stages this exact revision as a root dependency so SwiftPM can
 // load Ada's two nested packages (Gravity and StudioCore) on Windows.
-let engineRevision = "52dc2431ac91212fd5737d5058be50496543680a"
+let engineRevision = "52e848ea8fcc5307aff2e9ca768674cd3c2dab4a"
 let sdk = ProcessInfo.processInfo.environment["ADAENGINE_PACKAGE_PATH"]
 let engine = sdk.map { Package.Dependency.package(name: "AdaEngine", path: $0) }
     ?? .package(url: "https://github.com/AdaEngine/Ada.git", revision: engineRevision)

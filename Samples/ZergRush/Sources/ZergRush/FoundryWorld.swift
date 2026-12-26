@@ -145,42 +145,53 @@ private struct MovingPart {
     let name: String
     let parent: Entity
     let weapon: Bool
-    var entities = [Entity]()
-    var edges = [Int]()
-    var count = 0
-    var last = 0
+    struct Slot {
+        let entity: Entity
+        var owner: Int?
+        var edge = 0
+        var submitted = false
+    }
+    var slots: [Slot] = []
 
-    mutating func pose(_ world: World, transform: Transform, joints: [Transform3D], edge: Int = 0) throws {
-        if count == entities.count {
+    mutating func pose(_ world: World, owner: Int, transform: Transform, joints: [Transform3D], edge: Int = 0) throws {
+        // Core3D tracks the previous transform by entity. Keep the same slot
+        // when an actor moves from the live list into the dissolving list.
+        let index = slots.firstIndex { $0.owner == owner } ?? slots.firstIndex { $0.owner == nil } ?? slots.count
+        if index == slots.count {
             var mesh = geometry.component
             mesh.castShadows = !weapon
             mesh.receiveShadows = !weapon
-            let entity = world.spawn(name + " \(count + 1)") { Transform() }
+            let entity = world.spawn(name + " \(index + 1)") { Transform() }
             entity.components[Mesh3DComponent.self] = mesh
             entity.components[SkinnedMesh3DComponent.self] = FoundryRig.skin(root: entity.id, joints: joints.count)
             parent.addChild(entity)
-            entities.append(entity)
-            edges.append(0)
+            slots.append(Slot(entity: entity))
         }
-        let entity = entities[count]
-        if edge != edges[count] {
+        let entity = slots[index].entity
+        if edge != slots[index].edge {
             entity.components[Mesh3DComponent.self]?.materials = [geometry.edges[edge]]
-            edges[count] = edge
+            slots[index].edge = edge
         }
-        if count >= last { entity.components[Visibility.self] = .visible }
+        if slots[index].owner == nil {
+            slots[index].owner = owner
+            entity.components[Visibility.self] = .visible
+        }
+        slots[index].submitted = true
         entity.components[Transform.self] = transform
         if var skin = entity.components[SkinnedMesh3DComponent.self] {
             try FoundryRig.apply(joints, to: &skin)
             entity.components[SkinnedMesh3DComponent.self] = skin
         }
-        count += 1
     }
     mutating func finish() {
-        if count < last {
-            for i in count..<last { entities[i].components[Visibility.self] = .hidden }
+        for i in slots.indices where slots[i].owner != nil {
+            if slots[i].submitted {
+                slots[i].submitted = false
+            } else {
+                slots[i].entity.components[Visibility.self] = .hidden
+                slots[i].owner = nil
+            }
         }
-        last = count
-        count = 0
     }
 }
 
@@ -322,7 +333,7 @@ private struct MovingPart {
             g.player = V(-0.74, 0, 0)
             g.pitch = 0.141
             g.yaw = -0.086
-            var actor = Foe(.conductor, V(0.65, -1.59, 3.62), beat: 1000)
+            var actor = Foe(.conductor, V(0.65, -1.59, 3.62), beat: 1000, spawnID: -1)
             actor.heading = -0.66 + sin(time * 0.68) * 0.024
             actor.born = time
             g.foes = [actor]
@@ -352,7 +363,7 @@ private struct MovingPart {
                 let glow = mode.title ? 0.5 + 0.48 * sin(time * 2.4) : g.pulse
                 surface = Burn.furnace(pulse: glow, warning: f.telegraph)
             }
-            try cast[index].pose(world, transform: model, joints: pose, edge: surface)
+            try cast[index].pose(world, owner: f.spawnID, transform: model, joints: pose, edge: surface)
         }
         if !mode.title {
             for husk in g.husks {
@@ -362,14 +373,16 @@ private struct MovingPart {
                 let scale = husk.species.size
                 let pose = demons[husk.species.rawValue].pose(husk.demonMotion, collapse: fade)
                 let model = Transform(rotation: Quat(axis: .up, angle: -husk.yaw), scale: Vector3(scale), position: root.ada)
-                try cast[husk.species.rawValue].pose(world, transform: model, joints: pose, edge: Burn.death(fade))
+                try cast[husk.species.rawValue].pose(world, owner: husk.spawnID, transform: model,
+                                                     joints: pose, edge: Burn.death(fade))
             }
             // Same camera and depth buffer as the world. Place the gun inside
             // the collision capsule. Preserve its framing when changing FOV.
             let shown = g.changing > 0.11 ? 1 - g.gun : g.gun
             let side = 0.26 * lens / 0.63
             let model = Transform(rotation: turn, scale: [side, side, 0.26], position: g.eye.ada)
-            try cast[demons.count + shown].pose(world, transform: model, joints: FoundryRig.weapon(shot, shown: shown))
+            try cast[demons.count + shown].pose(world, owner: shown, transform: model,
+                                                joints: FoundryRig.weapon(shot, shown: shown))
             for d in g.drops where d.cooldown <= 0 {
                 let p = d.p + vertical * (0.73 + sin(time * 3) * 0.09)
                 boxes[d.heal ? 0 : 1].place(p, Quat(axis: .up, angle: -time * 1.43), 1)

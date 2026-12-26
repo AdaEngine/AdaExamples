@@ -57,7 +57,8 @@ struct Foe: Sendable {
     var nextAttack: Int
     var stride: Float = 0, flash: Float = 0, strike: Float = 0, born: Float = 0
     var dash = V.zero
-    var pattern = 0
+    // Unique for this run, including the time spent dissolving after a kill.
+    let spawnID: Int
     var heading: Float?
     var intent: Windup?
     var aim = V.zero
@@ -92,7 +93,8 @@ struct Foe: Sendable {
         }
         return DemonMotion(age: born, stride: stride, gait: gait, attack: attack, intent: move)
     }
-    init(_ k: Species, _ pos: V, beat: Int) {
+    init(_ k: Species, _ pos: V, beat: Int, spawnID: Int = 0) {
+        self.spawnID = spawnID
         kind = k
         hp = k.life
         p = pos
@@ -110,6 +112,7 @@ struct Spark: Sendable {
     var kind: Int
 }
 struct EmberHusk: Sendable {
+    let spawnID: Int
     let species: Species
     let origin: V
     let floor, yaw: Float
@@ -275,9 +278,9 @@ struct Combat: Sendable {
                 }
             }
             if k == .seer { best.y += 2.4 }
-            var f = Foe(k, best, beat: Int(ceil(beat)) + (flanking ? 3 : 5) + i % 4)
+            var f = Foe(k, best, beat: Int(ceil(beat)) + (flanking ? 3 : 5) + i % 4,
+                        spawnID: kills + foes.count)
             f.hp = k.vitality(cycle: cycles)
-            f.pattern = kills + foes.count
             foes.append(f)
             burst(best + vertical, 14, 1)
         }

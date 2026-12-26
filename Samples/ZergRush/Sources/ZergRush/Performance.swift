@@ -239,7 +239,7 @@ extension Session {
                 var rising = Foe(.guardDog, anchor, beat: 900)
                 rising.born = fraction * 0.4
                 g.foes = [rising]
-                var falling = EmberHusk(species: .guardDog, origin: V(1, 0, -12.3), floor: 0, yaw: -0.23,
+                var falling = EmberHusk(spawnID: 1, species: .guardDog, origin: V(1, 0, -12.3), floor: 0, yaw: -0.23,
                                         demonMotion: rising.demonMotion(at: g.beat))
                 falling.age = fraction * falling.duration
                 g.husks = [falling]

@@ -82,7 +82,7 @@ extension Combat {
                     let delta = eye - f.center
                     husks.append(
                         EmberHusk(
-                            species: f.kind, origin: f.p, floor: Arena.ground(f.p),
+                            spawnID: f.spawnID, species: f.kind, origin: f.p, floor: Arena.ground(f.p),
                             yaw: f.heading ?? atan2(delta.x, -delta.z), demonMotion: f.demonMotion(at: beat)))
                     burst(f.center, 38, 1)
                     burst(f.center, 15, 2)
@@ -118,27 +118,27 @@ extension Combat {
         let toPlayer = unit(flat(delta))
         f.clear = Arena.wall(f.center, unit(delta)) > range - 0.02
         let flying = f.kind == .seer
-        let facing: Float = f.pattern.isMultiple(of: 2) ? 1 : -1
+        let facing: Float = f.spawnID.isMultiple(of: 2) ? 1 : -1
         let lateral = V(toPlayer.z, 0, -toPlayer.x) * facing
         // Eye contact across a gallery does not imply a walkable path.
         let climb = !flying && !Arena.canWalk(f.p, toPlayer, length(flat(delta)) - 0.07)
         if !f.clear || climb {
             f.direction = unit(flat(pursuit.waypoint(f.p, player) - f.p))
         } else if flying {
-            let strafe = sin(f.born * 1.35 + Float(f.pattern) * 1.6)
+            let strafe = sin(f.born * 1.35 + Float(f.spawnID) * 1.6)
             f.direction = toPlayer * limit((range - 12) / 4, -0.86, 1) + lateral * strafe * 0.76
         } else if range < f.radius + 0.96 {
             f.direction = .zero
         } else if f.kind == .hound && range > 4 && f.p.y < 0.42 && player.y < 0.42 {
             let sweep = limit((range - 4) * 0.07, 0, 0.54)
             let lead = flat(velocity) * (gentle ? 0.1 : 0.24)
-            let flank: Float = f.pattern.isMultiple(of: 3) ? 0 : sweep
+            let flank: Float = f.spawnID.isMultiple(of: 3) ? 0 : sweep
             f.direction = unit(flat(delta) + lead + lateral * (flank * range))
             if !Arena.canWalk(f.p, f.direction, 2) { f.direction = toPlayer }
         } else {
             f.direction = toPlayer
         }
-        f.cooldown = 0.055 + Float(f.pattern % 5) * 0.004
+        f.cooldown = 0.055 + Float(f.spawnID % 5) * 0.004
     }
 
     mutating func engage(_ f: inout Foe) {

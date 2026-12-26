@@ -1,7 +1,8 @@
 # Stage a local Windows build next to the source. Never modify the SwiftPM binaries.
 [CmdletBinding()]
-param([switch]$Build, [switch]$Zip, [switch]$Boost)
+param([switch]$Build, [switch]$Zip, [switch]$Boost, [switch]$ArchiveOnly)
 $ErrorActionPreference = 'Stop'
+if ($ArchiveOnly) { $Zip = $true }
 Push-Location (Split-Path -Parent $PSScriptRoot)
 $stage = $null
 try {
@@ -33,7 +34,9 @@ try {
     }
     $texts = Join-Path $play 'Notices'
     New-Item -ItemType Directory -Force -Path $texts | Out-Null
-    Copy-Item -LiteralPath '.local\StartRush.exe' -Destination 'Zerg Rush.exe' -Force
+    if (!$ArchiveOnly) {
+        Copy-Item -LiteralPath '.local\StartRush.exe' -Destination 'Zerg Rush.exe' -Force
+    }
     Copy-Item -LiteralPath (Join-Path $release 'ZergRush.exe') -Destination $play -Force
     Copy-Item -LiteralPath 'Assets' -Destination $play -Recurse -Force
     Get-ChildItem -LiteralPath $release -Directory -Filter 'AdaEngine_*.resources' |
@@ -79,11 +82,14 @@ try {
     Copy-Item -LiteralPath 'Design\Credits.md' -Destination $texts -Force
     Write-Output "Staged $($binary.FullName) $((Get-FileHash $binary.FullName).Hash)"
     if ($Zip) {
-        New-Item -ItemType Directory -Path $live -Force | Out-Null
-        foreach ($file in Get-ChildItem -LiteralPath $play -Force) {
-            Copy-Item -LiteralPath $file.FullName -Destination $live -Recurse -Force
+        if (!$ArchiveOnly) {
+            New-Item -ItemType Directory -Path $live -Force | Out-Null
+            foreach ($file in Get-ChildItem -LiteralPath $play -Force) {
+                Copy-Item -LiteralPath $file.FullName -Destination $live -Recurse -Force
+            }
         }
-        Copy-Item -LiteralPath 'Zerg Rush.exe','README.md' -Destination $stage.FullName
+        Copy-Item -LiteralPath '.local\StartRush.exe' -Destination (Join-Path $stage.FullName 'Zerg Rush.exe')
+        Copy-Item -LiteralPath 'README.md' -Destination $stage.FullName
         $archive = Join-Path $scratch ($stage.Name + '.zip')
         [IO.Compression.ZipFile]::CreateFromDirectory($stage.FullName, $archive)
         [IO.File]::Move($archive, (Join-Path $PWD 'ZergRush-Windows-x64.zip'), $true)

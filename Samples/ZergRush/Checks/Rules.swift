@@ -71,9 +71,10 @@ import Foundation
         precondition(g.foes[0].telegraph == 0 && g.health == 100, "dodged a committed attack")
         g.start()
         g.gun = 1
-        g.foes = [Foe(.hound, V(-0.49, 0, -12), beat: 6), Foe(.hound, V(0.69, 0, -12), beat: 6)]
+        g.foes = [Foe(.hound, V(-0.49, 0, -12), beat: 6), Foe(.hound, V(0.69, 0, -12), beat: 6, spawnID: 1)]
         g.shoot(true)
         precondition(g.kills == 2 && g.chain == 1 && g.rounds[1] == 7)
+        precondition(Set(g.husks.map(\.spawnID)) == [0, 1], "Each collapsing opponent keeps its motion history")
         g.start()
         g.wave = 2
         g.foes.removeAll()
@@ -109,8 +110,7 @@ import Foundation
             for (index, start) in Arena.entries.enumerated() where length(start - target) > 7 {
                 var g = Combat()
                 g.player = target
-                g.foes = [Foe(.hound, start, beat: 999)]
-                g.foes[0].pattern = index
+                g.foes = [Foe(.hound, start, beat: 999, spawnID: index)]
                 for _ in 0..<900 {
                     if length(g.foes[0].p - target) < 2.2 { break }
                     for _ in 0..<3 { g.updateFoes(0.01) }

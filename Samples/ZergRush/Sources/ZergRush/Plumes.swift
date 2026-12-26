@@ -186,7 +186,7 @@ enum Plumes {
 
         mutating func combustion(_ g: Combat) {
             for foe in g.foes where foe.born < 0.4 || foe.flash > 0 {
-                let seed = Float(foe.pattern) * 1.714
+                let seed = Float(foe.spawnID) * 1.714
                 if foe.born < 0.4 {
                     let delta = eye - foe.center
                     let heading = foe.heading ?? atan2(delta.x, -delta.z)
