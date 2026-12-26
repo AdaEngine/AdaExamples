@@ -52,6 +52,13 @@
       button { padding: .58em 1em; font-size: clamp(12px, 3.65vw, 16px); white-space: nowrap }
       #size { margin-top: .75em }
     }
+    @media (max-height: 340px) {
+      #ada-loader[data-state=error] :is(header, #beat) { display: none }
+      #ada-loader[data-state=error] h1 { font-size: min(10vw, 19vh); margin: 0 0 .28em }
+      #ada-loader[data-state=error] #loading { width: 54vw }
+      #ada-loader[data-state=error] #ada-loader-status { display: block; font-size: 12px; line-height: 1.28 }
+      #ada-loader[data-state=error] #windows { display: flex; width: fit-content; margin-top: .6em }
+    }
     @media (max-aspect-ratio: 4/3) {
       #ada-loader::before { background-size: 138vw auto; mask-image: linear-gradient(to left,#000 12%,transparent 55%) }
       main { width: 72vw }

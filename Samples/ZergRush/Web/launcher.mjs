@@ -52,7 +52,7 @@ export function launch({ run, getMemory, hideLoader, build }) {
     hideLoader();
     if (document.hasFocus()) canvas()?.focus({ preventScroll: true });
   });
-  const fail = error => {
+  const fail = (error, unsupported = false) => {
     console.error("[Zerg Rush]", error);
     const overlay = byId("ada-loader");
     if (!overlay || overlay.dataset.state === "error") return;
@@ -60,15 +60,14 @@ export function launch({ run, getMemory, hideLoader, build }) {
     byId("start").hidden = true;
     byId("loading").hidden = false;
     byId("windows").hidden = false;
-    byId("ada-loader-status").textContent = tr(
-      "Couldn’t start Zerg Rush. Use a desktop browser with WebGPU or download the game for Windows.",
-      "Не удалось запустить игру. Откройте её в настольном браузере с WebGPU или скачайте для Windows."
-    );
+    byId("ada-loader-status").textContent = unsupported
+      ? tr("Play on a computer with hardware WebGPU support.", "Для игры нужен компьютер с поддержкой WebGPU.")
+      : tr("Couldn’t load the game. Reload the page or play on Windows.", "Не удалось загрузить игру. Обновите страницу или скачайте версию для Windows.");
     audio.dispose();
     input.dispose();
   };
   if (!navigator.gpu || !globalThis.DecompressionStream) {
-    fail(new Error("WebGPU or DecompressionStream unavailable"));
+    fail(new Error("WebGPU or DecompressionStream unavailable"), true);
     return;
   }
   play.disabled = false;
@@ -92,7 +91,7 @@ export function launch({ run, getMemory, hideLoader, build }) {
       return;
     }
     if (!adapter || adapter.info?.isFallbackAdapter) {
-      fail(new Error("No hardware WebGPU adapter available"));
+      fail(new Error("No hardware WebGPU adapter available"), true);
       return;
     }
     window.addEventListener("error", event => { if (!ready) fail(event.error ?? event.message); });
