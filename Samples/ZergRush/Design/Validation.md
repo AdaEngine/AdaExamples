@@ -1,5 +1,25 @@
 # Building and validating Zerg Rush
 
+## Browser build
+
+Use Swift 6.3.2 and its WebAssembly SDK on Linux or WSL. The default SDK identifier is `swift-6.3.2-RELEASE_wasm`. Install Git, rsync and Python 3.10 or later. Run these commands in the sample directory.
+
+```sh
+export ZERG_WEB_SCRATCH="$HOME/.cache/ada-zerg-rush"
+bash Web/build.sh "$ZERG_WEB_SCRATCH/play"
+python3 -m http.server 8080 --bind 127.0.0.1 --directory "$ZERG_WEB_SCRATCH/play"
+```
+
+Open [embed.html](http://127.0.0.1:8080/embed.html) in a desktop browser with WebGPU. Click **Play in browser** to load the game and enable audio. Select the first row to start, fire a burst, switch weapons with Q, and check that Esc pauses the music and releases the pointer. The second row starts Survival. The first launch compiles the shaders before enabling menu input.
+
+`Web/build.sh` uses the pinned Ada revision. You can point `ADAENGINE_PACKAGE_PATH` at a local checkout. The script stages the Swift sources separately so web dependencies leave the Windows lockfile intact. Keep the scratch directory on the Linux filesystem in WSL. Set `SWIFT_WASM_SDK` to override the SDK identifier.
+
+The engine's `export-web` plugin produces a WASI reactor and the Core3D shader stages. `Web/package.py` adds the game's Web Audio and pointer-lock bindings, packs the resources into a read-only filesystem, and compresses both the game and the data for static hosting. The MP3s replace the two music WAVs for delivery. The browser decodes them before combat. All other assets come from the same directory used by the desktop build.
+
+Publish the contents of the output directory together over HTTPS. The page needs no custom server. The optional argument `--poster ../conductor.png` after the output directory reuses the site's existing copy of the title image. Keep the iframe on the same origin, allow fullscreen and autoplay, and allow pointer lock if you apply sandbox restrictions.
+
+For browser diagnostics append `?trace` to the embed URL. The console reports the scene and HUD resolution, menu state, shots and audio position. `__adaSAGAHost.metrics().presentedFrames` counts completed canvas copies. Each frame can require many GPU submissions. Neither counter measures physical monitor refreshes.
+
 ## Build for Windows x64
 
 Install PowerShell 7, Git, Swift 6.3.1 with the Windows SDK and the Visual Studio 2022 C++ tools. Running the game with sound requires a Vulkan-capable graphics driver and an audio device compatible with XAudio2. The first build needs internet access. Open PowerShell in the game directory.

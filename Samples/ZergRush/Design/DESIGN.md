@@ -20,6 +20,8 @@ Scanned materials, physically based shading and the foundry's lighting map give 
 
 XAudio2 reports playback position as a count of samples played. Both tracks run at 150 BPM, or 19,200 samples per beat at 48 kHz. The music clock drives shot timing and visual cues. The mix keeps the force of a hit, the direction of a threat and the sound of a pickup distinct. An internal clock takes over when no audio device is available. Eight taps measure the timing offset for a particular headset.
 
+In the browser the Play button unlocks Web Audio. An offline audio context decodes the two gapless tracks at 48 kHz and checks the length of each loop against the WAV source. The mixer keeps elapsed time across loops and saves the playhead when the tab loses focus. The Swift combat code receives that clock through the same BeatClock interface as the Windows build.
+
 ## From simulation to display
 
 1. `Player` handles input and audio. `Arena` and `Combat` calculate movement, attacks and scoring.
@@ -27,5 +29,7 @@ XAudio2 reports playback position as a count of samples played. Both tracks run 
 3. `RenderWorld` receives a consistent snapshot of the scene. `Plumes` adds particles to the engine's shared particle list. Core3D renders shadows and geometry, then processes reflections, fog, bloom and object motion.
 4. **Detail** renders the scene at full resolution. **Fast** renders at 75% of each dimension and reconstructs the output over several frames. It also lowers shadow resolution and disables screen-space reflections, volumetric lighting and screen-space ambient occlusion.
 5. Motion blur runs only in combat. Players choose the shutter setting. After color grading and blur, `Visor` draws the reticle, beat brackets, numbers and menus at the window's full resolution.
+
+The browser uses AdaEngine's SAGA WebGPU backend and Mado for input. Its render world runs serially. The engine allows two pending canvas presentations and suspends the next drawable acquisition until one completes. This keeps input and visible motion close while the browser compiles pipelines. The WebGPU backend uses fewer geometry attachments than Vulkan, so lighting and reflections can differ.
 
 See the [build and validation guide](Validation.md) for reproducible checks and the [credits](Credits.md) for materials, music and tools.

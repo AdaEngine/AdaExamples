@@ -216,7 +216,11 @@ private struct MovingPart {
         let surfaces = try FoundrySurfaces(device: RenderEngine.shared.renderDevice)
         demons = try Species.allCases.map { try DemonAsset($0, surfaces: surfaces) }
         sky = AssetHandle(surfaces.sky)
+        #if os(WASI)
+        probe = AssetHandle(try Self.webProbe())
+        #else
         probe = try AssetsManager.loadSync(ImageBasedLighting3D.self, at: Files.base.appendingPathComponent("Foundry/Hall.ibl").absoluteString)
+        #endif
         let works = Foundry.build()
         stacks = works.vents
         camera = world.spawn("Gunner", bundle: Camera3D(camera: Camera()))
@@ -411,6 +415,41 @@ private struct MovingPart {
         }
     }
 }
+
+#if os(WASI)
+private extension FoundryWorld {
+    // The browser mounts all four files before Swift starts. loadSync is
+    // unavailable on WASI, where waiting for another fetch would stall the UI.
+    static func webProbe() throws -> ImageBasedLighting3D {
+        let manifest = try JSONDecoder().decode(ImageBasedLighting3D.Manifest.self, from: Files.read("Foundry/Hall.ibl"))
+        guard manifest.version == 1, (2...16).contains(manifest.specularLevels),
+              manifest.specular.height.isMultiple(of: manifest.specularLevels)
+        else { throw Failure.asset("Foundry/Hall.ibl") }
+        func texture(_ map: ImageBasedLighting3D.Map, wrap: Bool) throws -> Texture2D {
+            guard (1...4096).contains(map.width), (1...4096).contains(map.height),
+                  map.file == URL(fileURLWithPath: map.file).lastPathComponent
+            else { throw Failure.asset(map.file) }
+            let bytes = try Files.read("Foundry/" + map.file)
+            let stride = map.width * 8
+            guard bytes.count == stride * map.height else { throw Failure.asset(map.file) }
+            let value = Texture2D(descriptor: TextureDescriptor(
+                width: map.width, height: map.height, pixelFormat: .rgba_16f, textureUsage: [.read],
+                textureType: .texture2D, debugLabel: map.file,
+                samplerDescription: SamplerDescriptor(minFilter: .linear, magFilter: .linear,
+                    mipFilter: .notMipmapped, addressModeU: wrap ? .repeat : .clampToEdge)))
+            bytes.withUnsafeBytes { buffer in
+                value.replaceRegion(RectInt(x: 0, y: 0, width: map.width, height: map.height),
+                                    withBytes: buffer.baseAddress!, bytesPerRow: stride)
+            }
+            return value
+        }
+        return try ImageBasedLighting3D(irradiance: texture(manifest.irradiance, wrap: true),
+                                       specular: texture(manifest.specular, wrap: true),
+                                       brdf: texture(manifest.brdf, wrap: false),
+                                       specularLevels: manifest.specularLevels)
+    }
+}
+#endif
 
 private extension Mesh {
     static func brass() -> Mesh {

@@ -3,6 +3,10 @@ import Foundation
 
 enum Files {
     static let base: URL = {
+        #if os(WASI)
+        // The web exporter preopens the asset directory in the WASI filesystem.
+        return URL(fileURLWithPath: "/Assets", isDirectory: true)
+        #else
         let cwd = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
         let exe = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
         for dir in [exe, cwd, exe.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()] {
@@ -10,6 +14,7 @@ enum Files {
             if FileManager.default.fileExists(atPath: path.appendingPathComponent("Choir.wav").path) { return path }
         }
         return cwd.appendingPathComponent("Assets")
+        #endif
     }()
     static func read(_ name: String) throws -> Data {
         try Data(contentsOf: base.appendingPathComponent(name))
@@ -27,7 +32,11 @@ enum Files {
         silent = mute
         available = !mute && zg_open() != 0
         guard available else { return }
-        let clips = [(0, "Choir"), (23, "Furnace")] + Cue.allCases.map { ($0.rawValue + 1, String(describing: $0)) }
+        var clips = Cue.allCases.map { ($0.rawValue + 1, String(describing: $0)) }
+        #if !os(WASI)
+        // The browser decodes the two full tracks directly into Web Audio.
+        clips += [(0, "Choir"), (23, "Furnace")]
+        #endif
         for (i, name) in clips {
             let wav = try Files.read(name + ".wav")
             guard wav.count > 44, wav[22] == 2, wav[34] == 16, wav[24] == 128, wav[25] == 187,

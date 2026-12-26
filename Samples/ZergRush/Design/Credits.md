@@ -35,3 +35,5 @@ The Windows build uses [Swift](https://www.swift.org/about/) 6.3.1 with Foundati
 Dependency notices are in `Play/Notices`. Portions of this software are copyright © The FreeType Project (www.freetype.org). All rights reserved. TinyXML-2 by Lee Thomason. Windows, Visual C++ and XAudio2 are Microsoft technologies. SAGA Vulkan handles rendering.
 
 The accelerated build uses AdaEngine's SAGA dependency at revision `fce0d53d500106a8ab7f58b37d43cc33bba3fa31` with changes to Vulkan command queue processing. The source project includes the patch in `Tools/SAGA-Vulkan.patch` and the build script in `Tools/Accelerate.ps1`.
+
+The browser version uses Swift 6.3.2, SAGA WebGPU, Mado, JavaScriptKit, browser_wasi_shim and Web Audio. The web distribution includes dependency notices in `Notices.txt`, the Oswald license and the WASI shim licenses. The two MP3s in `Web/Audio` are gapless encodes of the original tracks in `Assets`.

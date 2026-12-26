@@ -42,6 +42,11 @@ private struct TakeFrame: System {
 }
 
 final class Exchange: Resource, Sendable {
+    #if os(WASI)
+    // The browser runs both worlds serially. Capture launch failures before
+    // the first frame, then stop collecting per-node timings during play.
+    let startup = RenderGraphDiagnostics(isEnabled: true, capacity: 4)
+    #endif
     let image = Mutex(Shot())
     let failure = Mutex<String?>(nil)
     let frames = Mutex(0)
@@ -66,6 +71,9 @@ struct VisorPlugin: Plugin {
             return
         }
         render.insertResource(Visor())
+        #if os(WASI)
+        render.insertResource(exchange.startup)
+        #endif
         render.insertResource(exchange)
         render.insertResource(SceneFrame())
         render.addSystem(TakeFrame.self, on: .extract)

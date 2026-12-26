@@ -1,3 +1,4 @@
+#if !defined(__wasi__)
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <xaudio2.h>
@@ -149,3 +150,4 @@ void zg_close() {
     if (ownsCOM && comThread == GetCurrentThreadId()) CoUninitialize();
     ownsCOM = false;
 }
+#endif

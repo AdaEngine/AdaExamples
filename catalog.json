@@ -31,11 +31,11 @@
       "id": "zerg-rush",
       "kind": "sample",
       "title": "Zerg Rush",
-      "description": "Time your shots to the drums in a 3D foundry. Fight four waves or try endless survival on Windows with Vulkan.",
+      "description": "Time your shots to the drums in a 3D foundry. Fight four waves or try endless survival in a WebGPU browser or on Windows.",
       "path": "Samples/ZergRush",
       "preview": "Assets/Previews/zerg-rush.png",
       "archive": "ZergRush.zip",
-      "tags": ["Swift", "3D", "Shooter", "Audio", "Animation", "Lighting", "Input", "UI", "Desktop"]
+      "tags": ["Swift", "3D", "Shooter", "Audio", "Animation", "Lighting", "Input", "UI", "Desktop", "Web"]
     },
     {
       "id": "fold",

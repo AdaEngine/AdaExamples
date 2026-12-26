@@ -23,33 +23,52 @@ struct Settings: Codable, Sendable {
     var blur: BlurLevel?
     var motion: BlurLevel { blur ?? (steady ? .off : .light) }
     var fov: Float = 72
+    #if !os(WASI)
     static var path: URL {
         let base =
             ProcessInfo.processInfo.environment["LOCALAPPDATA"].map { URL(fileURLWithPath: $0) }
             ?? FileManager.default.homeDirectoryForCurrentUser
         return base.appendingPathComponent("ZergRush", isDirectory: true).appendingPathComponent("settings.json")
     }
+    #endif
     static func read() -> Self {
-        guard let data = try? Data(contentsOf: path), let saved = try? JSONDecoder().decode(Self.self, from: data),
+        #if os(WASI)
+        let data = BrowserInput.loadSettings()
+        #else
+        let data = try? Data(contentsOf: path)
+        #endif
+        guard let data, let saved = try? JSONDecoder().decode(Self.self, from: data),
             (1...15).contains(saved.sense), (0...10).contains(saved.music), (0...10).contains(saved.effects),
             (-180...180).contains(saved.offset), (58...100).contains(saved.fov), saved.record >= 0,
             saved.survivalRecord >= 0
         else {
             var fresh = Self()
             fresh.steady = zg_reduced_motion() != 0
+            #if os(WASI)
+            // Browser rendering and the Swift simulation share the main thread.
+            // Detail is available in Settings and persists across visits.
+            fresh.fastGraphics = true
+            #endif
             return fresh
         }
         return saved
     }
     func save() throws {
+        #if os(WASI)
+        try BrowserInput.saveSettings(JSONEncoder().encode(self))
+        #else
         let file = Self.path
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         try JSONEncoder().encode(self).write(to: file, options: .atomic)
+        #endif
     }
 }
 
 enum Action: Sendable, Equatable {
-    case start, survival, resume, guide, settings, close, home, back, calibrate, tap
+    case start, survival, resume, guide, settings, home, back, calibrate, tap
+    #if !os(WASI)
+    case close
+    #endif
     case change(Int)
 }
 struct Entry {
@@ -82,11 +101,15 @@ struct Menu: Sendable {
     func entries(_ phase: Phase) -> [Entry] {
         switch phase {
         case .title:
-            return [
+            var items = [
                 Entry("В бой", .start), Entry("Выживание", .survival), Entry("Как играть", .guide),
                 Entry("Настройки", .settings),
-                Entry("Трек", .change(8), settings.secondTrack ? "Напор" : "Литьё"), Entry("Выход", .close),
             ]
+            items.append(Entry("Трек", .change(8), settings.secondTrack ? "Напор" : "Литьё"))
+            #if !os(WASI)
+            items.append(Entry("Выход", .close))
+            #endif
+            return items
         case .paused:
             return [
                 Entry("Продолжить", .resume), Entry("Как играть", .guide), Entry("Настройки", .settings),

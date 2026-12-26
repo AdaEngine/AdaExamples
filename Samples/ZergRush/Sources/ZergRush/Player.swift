@@ -7,7 +7,11 @@ import Foundation
 import Math
 
 func report(_ line: String) {
+    #if os(WASI)
+    print(line)
+    #else
     FileHandle.standardError.write(Data((line + "\n").utf8))
+    #endif
 }
 struct Launch: Sendable {
     let args = CommandLine.arguments
@@ -26,6 +30,10 @@ struct Launch: Sendable {
     }
 }
 @main struct Player {
+    #if os(WASI)
+    // AdaApp installs JavaScriptEventLoop and yields to the browser on WASI.
+    @MainActor static func main() { GameWindow.main() }
+    #else
     @MainActor static func main() async {
         defer { zg_close() }
         let options = Launch()
@@ -43,11 +51,18 @@ struct Launch: Sendable {
             exit(1)
         }
     }
+    #endif
 }
 
 private struct GameWindow: App {
     let exchange: Exchange
     let options: Launch
+    #if os(WASI)
+    init() {
+        options = Launch()
+        exchange = Exchange(measure: options.test, profile: false)
+    }
+    #endif
     var body: some AppScene {
         DefaultAppWindow()
             .window(
@@ -78,17 +93,26 @@ private struct PlaySystem: System {
     init(world _: World) {}
     @MainActor func update(context: UpdateContext) async {
         do {
+            #if !os(WASI)
             if session.options.recording { try await session.awaitRecordingStep() }
+            #endif
             try session.frame(context.world, &input)
         } catch {
             report("Zerg Rush: " + String(describing: error))
+            #if os(WASI)
+            zg_close()
+            Application.shared.terminate()
+            #else
             exit(1)
+            #endif
         }
+        #if !os(WASI)
         if !session.options.test && session.live && session.g.phase != .fighting && session.g.phase != .calibrating {
             let active = Application.shared.windowManager.activeWindow?.isActive == true
             let deadline = session.last.advanced(by: .milliseconds(active ? 12 : 90))
             try? await Task.sleep(until: deadline, clock: .continuous)
         }
+        #endif
     }
 }
 
@@ -214,9 +238,11 @@ private struct PlaySystem: System {
             } else {
                 change(menu.from)
             }
+        #if !os(WASI)
         case .close:
             zg_close()
             Application.shared.terminate()
+        #endif
         case .change(let i):
             menu.change(i, by: amount)
             menu.calibrationBlocked = false
@@ -251,6 +277,7 @@ private struct PlaySystem: System {
             }
         }
     }
+    #if !os(WASI)
     // Let the recorder read exactly one submission per simulation step.
     // Re-rendering a held pose would erase its velocity before readback.
     func awaitRecordingStep() async throws {
@@ -266,9 +293,15 @@ private struct PlaySystem: System {
             }
         }
     }
+    #endif
 
     func frame(_ world: World, _ input: inout Input) throws {
         if let message = exchange.failure.withLock({ $0 }) { throw Failure.render(message) }
+        #if os(WASI)
+        if !live, let frame = exchange.startup.records.first(where: { $0.error != nil }), let error = frame.error {
+            throw Failure.render((frame.executionOrder.last ?? frame.graphLabel) + " " + error)
+        }
+        #endif
         if !started { try setup(world) }
         let now = ContinuousClock.now
         let span = last.duration(to: now).components
@@ -293,6 +326,10 @@ private struct PlaySystem: System {
         if count >= 12 {
             if !live {
                 live = true
+                #if os(WASI)
+                exchange.startup.isEnabled = false
+                exchange.startup.clear()
+                #endif
                 report("READY frames=\(count) audio=\(sound.available)")
             }
             meter.record(seconds, count)
@@ -360,16 +397,30 @@ private struct PlaySystem: System {
     }
     func interact(_ input: inout Input, _ dt: Float) throws {
         let windows = Application.shared.windowManager
+        #if os(WASI)
+        // A tab can lose and regain focus between two animation frames.
+        // Browsers also consume Escape themselves when releasing pointer lock.
+        let win = windows.activeWindow ?? windows.windows.values.first?.value
+        let active = zg_input_interrupted() == 0 && win?.isActive == true
+        defer {
+            BrowserInput.publish(menu, phase: g.phase, width: win?.frame.width ?? 0, height: win?.frame.height ?? 0)
+        }
+        #else
         // The QA harness posts messages to its own window, even while the desktop
         // belongs to another app. Only regular sessions capture the system cursor.
         let win = options.postedInput ? windows.windows.values.first?.value : windows.activeWindow
         let active = options.postedInput || win?.isActive == true
+        #endif
         if !active && g.phase == .fighting { change(.paused) }
         if !active && g.phase == .calibrating { action(.back) }
         if !active && previewLeft > 0 {
             previewLeft = 0
             sound.pause(true)
         }
+        #if os(WASI)
+        // A denied lock still allows movement inside the canvas and arrow keys.
+        let acquiringPointer = false
+        #else
         let grab = g.phase == .fighting && active && !options.postedInput
         let acquiringPointer = grab && input.getMouseMode() == .visible
         if acquiringPointer {
@@ -377,16 +428,25 @@ private struct PlaySystem: System {
             if options.trace { report("POINTER \(input.getMouseMode())") }
         }
         if !grab && input.getMouseMode() == .captured { input.releasePointerCapture() }
-        guard active, let win else {
-            keys.removeAll()
-            left = false
-            right = false
-            return
-        }
+        #endif
         let monitored: [KeyCode] = [
             .w, .a, .s, .d, .e, .r, .shift, .space, .q, .num1, .num2, .enter, .escape, .tab, .arrowUp, .arrowDown,
             .arrowLeft, .arrowRight, .f,
         ]
+        guard active, let win else {
+            #if os(WASI)
+            // Escape or the fire button may still be held when lock ends.
+            // They must not become a fresh "resume" on the next frame.
+            keys = Set(monitored.filter { input.isKeyPressed($0) })
+            left = input.isMouseButtonPressed(.left)
+            right = input.isMouseButtonPressed(.right)
+            #else
+            keys.removeAll()
+            left = false
+            right = false
+            #endif
+            return
+        }
         let current = Set(monitored.filter { input.isKeyPressed($0) })
         var taps = current.subtracting(keys)
         let l = input.isMouseButtonPressed(.left)
@@ -418,11 +478,13 @@ private struct PlaySystem: System {
             left = l
             right = r
         }
+        #if !os(WASI)
         if taps.contains(.f) {
             fullscreen.toggle()
             win.setWindowMode(fullscreen ? .fullscreen : .windowed)
             if options.trace { report("FULLSCREEN \(fullscreen)") }
         }
+        #endif
         if taps.contains(.escape) {
             switch g.phase {
             case .fighting: change(.paused)
@@ -490,7 +552,9 @@ private struct PlaySystem: System {
                 menu.selected = 0
                 hoverAfter = elapsed + 0.10
                 keepRecord()
+                #if !os(WASI)
                 input.releasePointerCapture()
+                #endif
                 if options.trace { report("RESULT kills=\(g.kills) score=\(g.score) endless=\(g.endless)") }
             }
             return
