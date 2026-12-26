@@ -1,0 +1,43 @@
+{
+  "schemaVersion": 3,
+  "ai": {
+    "mcp": { "allowedResourceRoots": [], "enabled": true }
+  },
+  "build": {
+    "system": "swiftpm",
+    "targets": ["ZergRush"],
+    "includedFiles": [],
+    "excludedFiles": []
+  },
+  "editor": {},
+  "engine": {},
+  "paths": {
+    "assets": "Assets",
+    "resourceRoots": ["Assets"],
+    "run": {},
+    "sources": "Sources"
+  },
+  "project": {
+    "displayName": "Zerg Rush · The Foundry",
+    "name": "ZergRush"
+  },
+  "run": {
+    "arguments": [],
+    "destination": "windows",
+    "environment": {}
+  },
+  "runtime": {
+    "moduleName": "ZergRush",
+    "plugins": {
+      "enable": [],
+      "disable": [],
+      "preset": "game3d",
+      "presetVersion": 1,
+      "settings": {}
+    },
+    "window": {
+      "isResizable": true,
+      "size": { "width": 1152, "height": 648 }
+    }
+  }
+}

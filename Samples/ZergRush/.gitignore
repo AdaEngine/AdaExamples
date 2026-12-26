@@ -1,0 +1,7 @@
+.build/
+.local/
+Play/
+Zerg Rush.exe
+ZergRush-Windows-x64.zip
+*.log
+__pycache__/

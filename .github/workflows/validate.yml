@@ -13,6 +13,29 @@ jobs:
       - name: Validate catalog
         run: python3 scripts/validate_catalog.py
 
+  zerg-rush-windows:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: Samples/ZergRush
+    steps:
+      - uses: actions/checkout@v5
+      - uses: compnerd/gha-setup-swift@v0.2.3
+        with:
+          branch: swift-6.3.1-release
+          tag: 6.3.1-RELEASE
+      - name: Test timing, collision and combat
+        run: .\Checks\Rules.cmd
+      - name: Build the Windows player
+        run: .\Build.cmd
+      - name: Verify the portable runtime and pinned Vulkan patch
+        run: |
+          .\Tools\Package.ps1 -Zip
+          .\Checks\Distribution.ps1
+          .\Tools\Accelerate.ps1 -PrepareOnly
+
   swift-samples:
     runs-on: macos-26
     strategy:

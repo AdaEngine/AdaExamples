@@ -1,0 +1,1303 @@
+diff --git a/Sources/SAGABackend/CommandBackendDevice.swift b/Sources/SAGABackend/CommandBackendDevice.swift
+index dc4ee3ba5e42f4b40cadc9600dfaaf241862fba6..9d0dee2438859f6230cfb9dac1d9e11d607d4dc9 100644
+--- a/Sources/SAGABackend/CommandBackendDevice.swift
++++ b/Sources/SAGABackend/CommandBackendDevice.swift
+@@ -16,6 +16,9 @@ extension CommandBackendDevice {
+
+ /// A single ordered native queue can accept another list before the previous list retires.
+ public protocol PipelinedCommandBackendDevice: CommandBackendDevice {
++    /// Fixed at device creation. Serial mode uses the original retirement-ordered queue.
++    var supportsPipelinedCommands: Bool { get }
++
+     /// Calls `onSubmitted` once after the list has been queued in native order. Return still means
+     /// real GPU retirement (and delivers any readbacks). On an early error the callback may be omitted.
+     func submitCommandList(
+@@ -23,6 +26,10 @@ public protocol PipelinedCommandBackendDevice: CommandBackendDevice {
+     ) async throws -> [[UInt32]]
+ }
+
++extension PipelinedCommandBackendDevice {
++    public var supportsPipelinedCommands: Bool { true }
++}
++
+ /// Single consumer completion latch. Deadlines end waiting, never imply GPU retirement.
+ public actor BackendCompletion {
+     private var result: Result<Void, GPUError>?
+diff --git a/Sources/SAGACore/Device.swift b/Sources/SAGACore/Device.swift
+index 1a078bd961956f5a711485ba7b55edea243dffe5..b55a58901a1ae03f914fb3b31b4fc854b81da2d3 100644
+--- a/Sources/SAGACore/Device.swift
++++ b/Sources/SAGACore/Device.swift
+@@ -948,7 +948,7 @@ public actor Device {
+             let error = normalize(error); record(error); throw error
+         }
+         if !usesAccelerationTracking {
+-            if let pipelined = commandBackend as? any PipelinedCommandBackendDevice {
++            if let pipelined = commandBackend as? any PipelinedCommandBackendDevice, pipelined.supportsPipelinedCommands {
+                 let (sequence, completion) = try enqueue(Array(commandResources), pipelines: true) { submission, submitted in
+                     try await pipelined.submitCommandList(submission.markingCommandsValidated(), list: list, onSubmitted: submitted)
+                 }
+diff --git a/Sources/SAGAVulkan/VulkanBindings.swift b/Sources/SAGAVulkan/VulkanBindings.swift
+index 5fd25041ca950e186fa39fbbcd33f376e3a837dd..9537ea45ab1fa65d48f18494bb3aef088ccd99d8 100644
+--- a/Sources/SAGAVulkan/VulkanBindings.swift
++++ b/Sources/SAGAVulkan/VulkanBindings.swift
+@@ -81,6 +81,7 @@ extension VulkanDevice: SamplerBackendDevice {
+     public func destroySampler(id: ResourceID) async { destroySamplerNow(id: id) }
+
+     func destroySamplerNow(id: ResourceID) {
++        if !quarantine.isEmpty { deferredDestruction.append { $0.destroySamplerNow(id: id) }; return }
+         guard let sampler = samplers.removeValue(forKey: id) else { return }
+         native.g.destroySampler(native.device, sampler.handle, nil)
+     }
+diff --git a/Sources/SAGAVulkan/VulkanDevice.swift b/Sources/SAGAVulkan/VulkanDevice.swift
+index 617599fb1bad7e8922836d71b433ab372409a737..2db6cd5e7ed78698ea258fefcf24beab5ab938ca 100644
+--- a/Sources/SAGAVulkan/VulkanDevice.swift
++++ b/Sources/SAGAVulkan/VulkanDevice.swift
+@@ -259,11 +259,14 @@ extension VulkanNativeDevice {
+ ///
+ /// Buffers use host-visible coherent memory in this slice. Textures, samplers, render passes,
+ /// indirect dispatch, immediates, queries and presentation are rejected with `GPUError.unsupported`.
+-public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExternalTextureBackendDevice {
++public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExternalTextureBackendDevice, PipelinedCommandBackendDevice {
+     public nonisolated let capabilities: DeviceCapabilities
+     public nonisolated let adapterName: String
+     public nonisolated let adapterKind: VulkanAdapterKind
+     public nonisolated let supportsPresentation: Bool
++    public nonisolated let supportsPipelinedCommands: Bool
++    var submissions = VulkanSubmissionWindow()
++    var submissionWaiters: [CheckedContinuation<Void, Never>] = []
+
+     struct Buffer {
+         var descriptor: BufferDescriptor
+@@ -323,8 +326,8 @@ public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExte
+     var accelerationStructures: [ResourceID: AccelerationStructureState] = [:]
+     var cachedDrawValidator: Pipeline?
+     var terminal = false
+-    /// Native objects of timed-out batches stay alive: the GPU may still be using them.
+-    var quarantine: [PendingBatch] = []
++    var quarantine: [UInt64: QuarantinedSubmission] = [:]
++    var deferredDestruction: [(isolated VulkanDevice) -> Void] = []
+     /// Command pools and fences of retired batches. Creating and destroying them per submission dominates tiny submissions.
+     var idleCommandPools: [(pool: UInt64, buffer: UInt)] = []
+     var idleFences: [UInt64] = []
+@@ -335,6 +338,10 @@ public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExte
+     var idleReadback: [VulkanHostBuffer] = []
+     #if DEBUG
+     var lastRenderPassCount = 0
++    var beforeFenceWaitForTesting: (@Sendable () async -> Void)?
++    var fenceFailureForTesting: GPUError?
++    var beforeFencePollForTesting: (@Sendable () async -> Void)?
++    var quarantinedReleasesForTesting = 0
+     var lastImageViewCount = 0
+     var lastGraphicsPipelineBindCount = 0
+     #endif
+@@ -345,7 +352,9 @@ public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExte
+     private static let idleResourceBufferByteLimit: UInt64 = 8 * 1024 * 1024
+     private static let idleResourceBufferCountLimit = 256
+
+-    init(adapter: VulkanAdapter, timeout: Duration, surface: VulkanSurfaceTarget? = nil, enablePresentation: Bool = false) throws {
++    init(adapter: VulkanAdapter, timeout: Duration, surface: VulkanSurfaceTarget? = nil, enablePresentation: Bool = false,
++         pipelineCommands: Bool = VulkanSubmissionWindow.requested) throws {
++        supportsPipelinedCommands = pipelineCommands
+         let presentable = surface != nil || enablePresentation
+         native = try VulkanNativeDevice(adapter: adapter, swapchain: presentable)
+         self.adapter = adapter
+@@ -468,10 +477,12 @@ public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExte
+     }
+
+     public func destroyExternalTexture(id: ResourceID) {
++        if !quarantine.isEmpty { deferredDestruction.append { $0.destroyExternalTexture(id: id) }; return }
+         if let external = externalTextures.removeValue(forKey: id) { native.destroy(external.parameters) }
+     }
+
+     public func destroyBuffer(id: ResourceID) {
++        if !quarantine.isEmpty { deferredDestruction.append { $0.destroyBuffer(id: id) }; return }
+         guard let buffer = buffers.removeValue(forKey: id) else { return }
+         invalidateDispatchRecording(using: id)
+         if pendingDispatchRecording?.resources.contains(id) == true {
+@@ -507,6 +518,7 @@ public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExte
+     }
+
+     public func close(owner: UInt64) {
++        if !quarantine.isEmpty { deferredDestruction.append { $0.close(owner: owner) }; return }
+         discardIdleDispatchRecording()
+         pendingDispatchRecording?.invalidated = true
+         idleCommandPools.forEach { native.f.destroyCommandPool(native.device, $0.pool, nil) }
+@@ -525,9 +537,7 @@ public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExte
+         destroyHelper(cachedDrawValidator)
+         cachedValidator = nil
+         cachedDrawValidator = nil
+-        if let presenter { presenter.destroy(native: native); self.presenter = nil }
+-        for extra in extraPresenters.values { extra.destroy(native: native) }
+-        extraPresenters.removeAll()
++        closePresenters()
+         for id in buffers.keys where id.device == owner { destroyBuffer(id: id) }
+         releaseIdleResourceBuffers()
+         for id in pipelines.keys where id.device == owner { destroyComputePipeline(id: id) }
+@@ -648,6 +658,7 @@ public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExte
+     }
+
+     public func destroyComputePipeline(id: ResourceID) {
++        if !quarantine.isEmpty { deferredDestruction.append { $0.destroyComputePipeline(id: id) }; return }
+         guard let pipeline = pipelines.removeValue(forKey: id) else { return }
+         invalidateDispatchRecording(using: id)
+         if pendingDispatchRecording?.resources.contains(id) == true {
+@@ -723,6 +734,7 @@ public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExte
+         var commandBuffer: UInt = 0
+         var descriptorPool: UInt64 = 0
+         var fence: UInt64 = 0
++        var lostDuringQueueSubmit = false
+         #if DEBUG
+         var graphicsPipelineBindCount = 0
+         #endif
+@@ -733,13 +745,33 @@ public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExte
+     }
+
+     public func submitCommandList(_ submission: Submission, list: CommandList) async throws -> [[UInt32]] {
++        try await runCommandList(submission, list: list, onSubmitted: nil)
++    }
++
++    public func submitCommandList(
++        _ submission: Submission, list: CommandList, onSubmitted: @escaping @Sendable () -> Void
++    ) async throws -> [[UInt32]] {
++        try await runCommandList(submission, list: list, onSubmitted: onSubmitted)
++    }
++
++    private func runCommandList(
++        _ submission: Submission, list: CommandList, onSubmitted: (@Sendable () -> Void)?
++    ) async throws -> [[UInt32]] {
+         try requireActive()
+-        if submission.commandsValidated, try writeMappedBufferUploads(list) { return [] }
++        while onSubmitted != nil && submissions.isFull {
++            await withCheckedContinuation { submissionWaiters.append($0) }
++            try requireActive()
++        }
++        if submission.commandsValidated, try writeMappedBufferUploads(list) {
++            onSubmitted?()
++            return []
++        }
+         if submission.commandsValidated, pendingDispatchRecording == nil,
+            let recording = idleDispatchRecording, recording.matches(list) {
+             idleDispatchRecording = nil
+             pendingDispatchRecording = .init(resources: recording.resources)
+             try await replayDispatchRecording(recording)
++            onSubmitted?()
+             return []
+         }
+         let recordForReuse = submission.commandsValidated && pendingDispatchRecording == nil
+@@ -772,13 +804,6 @@ public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExte
+         var readbackSize: UInt64 = 0
+         var descriptorTotals = DescriptorTotals()
+         var indirectLimits: [(linear: UInt32, axis: UInt32)] = []
+-        // The validators are created on first use and live as long as the device.
+-        var validator: Pipeline? = cachedValidator
+-        var drawValidator: Pipeline? = cachedDrawValidator
+-        defer {
+-            cachedValidator = validator
+-            cachedDrawValidator = drawValidator
+-        }
+
+         func planLegacy(_ recorded: BufferCommand) throws {
+             if revalidate { guard recorded.resources.allSatisfy(pinned.contains) else {
+@@ -859,7 +884,7 @@ public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExte
+                 descriptorTotals.sets += UInt32(plan.pipeline.setLayouts.count)
+                 if plan.indirect != nil {
+                     // GPU-authored group counts go through the dispatch validator before the draw.
+-                    validator = try validator ?? dispatchValidatorPipeline()
++                    if cachedValidator == nil { cachedValidator = try dispatchValidatorPipeline() }
+                     descriptorTotals.sets += 1
+                     descriptorTotals.add(VK.DescriptorType.storageBuffer, 3)
+                     indirectLimits.append(plan.meshUsesTask
+@@ -886,7 +911,7 @@ public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExte
+                 operations.append(.render(plan))
+             case .renderIndirect:
+                 let plan = try planIndirectRender(command, slot: indirectLimits.count, totals: &descriptorTotals)
+-                drawValidator = try drawValidator ?? drawValidatorPipeline()
++                if cachedDrawValidator == nil { cachedDrawValidator = try drawValidatorPipeline() }
+                 descriptorTotals.sets += UInt32(plan.pipeline.setLayouts.count) + 1
+                 descriptorTotals.add(VK.DescriptorType.storageBuffer, 3)
+                 indirectLimits.append((plan.indexed == nil ? 3 : 4, 0))
+@@ -931,8 +956,7 @@ public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExte
+                     operations.append(.dispatch(DispatchPlan(pipeline: pipeline, writes: writes, groups: groups,
+                                                              immediates: dispatch.immediates, indirect: nil)))
+                 case .indirect(let source, let offset):
+-                    let validatorPipeline = try validator ?? dispatchValidatorPipeline()
+-                    validator = validatorPipeline
++                    if cachedValidator == nil { cachedValidator = try dispatchValidatorPipeline() }
+                     descriptorTotals.sets += 1
+                     descriptorTotals.add(VK.DescriptorType.storageBuffer, 3)
+                     operations.append(.dispatch(DispatchPlan(
+@@ -1007,7 +1031,10 @@ public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExte
+                 try planCompact(record)
+             }
+         }
+-        guard !operations.isEmpty else { return [] }
++        guard !operations.isEmpty else {
++            onSubmitted?()
++            return []
++        }
+
+         var batch = PendingBatch()
+         let f = native.f
+@@ -1167,7 +1194,7 @@ public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExte
+                         barrier()
+                         plan.indirectArguments = (arguments.handle, validatedOffset)
+                     } else
+-                    if let indirect = plan.indirect, plan.meshGroups != nil, let validator, let scratch = batch.scratch {
++                    if let indirect = plan.indirect, plan.meshGroups != nil, let validator = cachedValidator, let scratch = batch.scratch {
+                         let base = UInt64(indirect.slot) * Self.scratchStride
+                         copy(indirect.source, indirect.offset, scratch.handle, base, 12)
+                         barrier()
+@@ -1181,7 +1208,7 @@ public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExte
+                         f.cmdDispatch(commandBuffer, 1, 1, 1)
+                         barrier()
+                         plan.indirectArguments = (scratch.handle, base + 256)
+-                    } else if let indirect = plan.indirect, let drawValidator, let scratch = batch.scratch {
++                    } else if let indirect = plan.indirect, let drawValidator = cachedDrawValidator, let scratch = batch.scratch {
+                         let base = UInt64(indirect.slot) * Self.scratchStride
+                         copy(indirect.source, indirect.offset, scratch.handle, base, plan.indexed == nil ? 16 : 20)
+                         barrier()
+@@ -1205,7 +1232,7 @@ public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExte
+                         f.cmdBindPipeline(commandBuffer, VK.pipelineBindPointCompute, pipeline.pipeline)
+                     }
+                     var indirectOffset: UInt64 = 0
+-                    if let indirect = plan.indirect, let validator, let scratch = batch.scratch {
++                    if let indirect = plan.indirect, let validator = cachedValidator, let scratch = batch.scratch {
+                         let base = UInt64(indirect.slot) * Self.scratchStride
+                         copy(indirect.source, indirect.offset, scratch.handle, base, 12)
+                         barrier()
+@@ -1254,19 +1281,29 @@ public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExte
+
+             try submitBatch(&batch)
+         } catch {
+-            if case GPUError.deviceLost = error { terminal = true }
+-            releaseBatch(batch)
++            failedSubmission(batch, error: error)
+             throw error
+         }
+
+         if recordForReuse {
+             let resources = Set(submission.resources).union(list.pipelines.map(\.id))
+             pendingDispatchRecording = .init(resources: resources)
+-            try await waitForBatch(batch)
++            try await waitForBatch(batch, recording: true)
+             finishDispatchRecording(.init(list: list, batch: batch, resources: resources))
++            onSubmitted?()
+             return []
+         }
+-        try await waitForBatch(batch)
++        // All resource-bearing operations finish with an all-commands memory barrier. The next
++        // list may now enter the same queue. Only a signalled fence permits pool reuse or readback.
++        if let onSubmitted {
++            submissions.submitted(fence: batch.fence, resources: submission.resources)
++            onSubmitted()
++        }
++        #if DEBUG
++        if onSubmitted != nil { await beforeFenceWaitForTesting?() }
++        #endif
++        try await waitForBatch(batch, pipelined: onSubmitted != nil)
++        if onSubmitted != nil { finishSubmission(fence: batch.fence) }
+         var results: [[UInt32]] = []
+         if let readback = batch.readback {
+             for (operation, size) in zip(operations.compactMap { operation -> UInt64? in
+@@ -1288,16 +1325,12 @@ public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExte
+         return results
+     }
+
+-    /// The trusted device queue has retired earlier commands for these resource IDs. Vulkan makes coherent host
+-    /// writes visible on the next queue submission, so an upload-only job needs neither a transfer nor a fence.
++    /// Vulkan makes coherent host writes visible on the next submission. Check all destinations
++    /// before writing the first byte, since an earlier command may still be using a buffer.
+     /// Keep uploads interleaved with other commands in the regular path, where GPU barriers enforce their order.
+     private func writeMappedBufferUploads(_ list: CommandList) throws -> Bool {
+-        let commands = list.legacyCommands
+-        guard !commands.isEmpty, commands.count == list.count, commands.allSatisfy({
+-            if case .writeBytes = $0 { return true }
+-            return false
+-        }) else { return false }
+-        for command in commands {
++        guard submissions.canMapUploads(list) else { return false }
++        for command in list.legacyCommands {
+             guard case .writeBytes(let id, let offset, let bytes, let dataOffset, let byteCount) = command,
+                   let buffer = buffers[id] else { throw GPUError.validation("Unknown Vulkan upload buffer") }
+             let source = try BufferCommand.uploadBytes(bytes, dataOffset: dataOffset, byteCount: byteCount)
+@@ -1378,7 +1411,7 @@ public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExte
+     /// Waits for the fence on a dispatch thread, so no cooperative thread blocks and completion wakes the caller
+     /// immediately (sleep-polling is limited by the OS timer tick, about 15.6 ms on Windows).
+     /// Cancelling the caller does not stop the wait, because native resources must outlive the GPU work.
+-    func waitForFence(_ fence: UInt64) async throws {
++    func waitForFence(_ fence: UInt64, pipelined: Bool = false) async throws {
+         // Short work usually finishes within microseconds. Spinning briefly avoids a thread hop and wake-up latency.
+         let clock = ContinuousClock()
+         let spinUntil = clock.now + .microseconds(150)
+@@ -1386,7 +1419,8 @@ public actor VulkanDevice: ComputeAccelerationStructureBackendDevice, PlanarExte
+             let status = native.f.getFenceStatus(native.device, fence)
+             if status == VK.success { return }
+             guard status == VK.notReady else { try vulkanCheck(status, "fence wait"); return }
+-            if clock.now >= spinUntil { break }
++            // Yield the Vulkan actor promptly so it can encode the next accepted list.
++            if pipelined || clock.now >= spinUntil { break }
+         }
+         let wait = native.f.waitForFences
+         let device = native.device
+diff --git a/Sources/SAGAVulkan/VulkanPresentation.swift b/Sources/SAGAVulkan/VulkanPresentation.swift
+index 1be5a9256c8e6fb3663c9c34c9900012e4f5f629..3e3551b4a68d506ce93af707ef46c3443d62f078 100644
+--- a/Sources/SAGAVulkan/VulkanPresentation.swift
++++ b/Sources/SAGAVulkan/VulkanPresentation.swift
+@@ -1,5 +1,6 @@
+ import SAGATypes
+ import SAGABackend
++import Dispatch
+ #if os(Windows)
+ import WinSDK
+ #endif
+@@ -401,8 +402,11 @@ final class VulkanPresenter {
+         if handle != 0 { functions.destroySwapchain(device, handle, nil) }
+     }
+
+-    func destroy(native: VulkanNativeDevice) {
+-        _ = native.f.deviceWaitIdle(native.device)
++    #if DEBUG
++    var idleFailureForTesting: VkResult?
++    #endif
++
++    fileprivate func destroyAfterIdle(native: VulkanNativeDevice) {
+         releaseSwapchain(device: native.device, handle: swapchain)
+         swapchain = 0
+         functions.destroySurface(native.instance.handle, surface, nil)
+@@ -463,6 +467,7 @@ extension VulkanDevice: PresentationBackendDevice {
+         _ target: VulkanSurfaceTarget, prefersLatestFrame: Bool, prefersUncapped: Bool,
+         onPresentationRetryChanged: (@Sendable (Bool) -> Void)?
+     ) throws -> (UInt32, VulkanPresenter) {
++        try requireActive()
+         guard supportsPresentation else { throw GPUError.unsupported("This Vulkan device has no presentation support") }
+         let id = nextSurfaceID
+         let presenter = try VulkanPresenter(
+@@ -474,13 +479,48 @@ extension VulkanDevice: PresentationBackendDevice {
+         return (id, presenter)
+     }
+
+-    /// Detaches a surface. The device can still attach replacement surfaces.
+-    public func removeSurface(_ id: UInt32) {
+-        if id == 0 {
+-            presenter?.destroy(native: native)
+-            presenter = nil
+-        } else {
+-            extraPresenters.removeValue(forKey: id)?.destroy(native: native)
++    /// The caller can release its platform window lease once this returns.
++    public func removeSurface(_ id: UInt32) async {
++        while true {
++            if !quarantine.isEmpty {
++                await withCheckedContinuation { waiter in
++                    deferredDestruction.append { _ in waiter.resume() }
++                }
++            } else if detachSurface(id) {
++                return
++            } else {
++                // Idle failed without confirming device loss. Retain the presenter and lease
++                // even if the caller cancels. Release the actor between attempts.
++                stopSubmissions()
++                await withCheckedContinuation { waiter in
++                    DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(50)) { waiter.resume() }
++                }
++            }
++        }
++    }
++
++    /// Actor isolation orders idle checks with queue submissions. Look up by ID on each
++    /// attempt so a concurrent close and a pending removal cannot destroy the same surface.
++    private func detachSurface(_ id: UInt32) -> Bool {
++        guard let surface = id == 0 ? presenter : extraPresenters[id] else { return true }
++        let status = native.f.deviceWaitIdle(native.device)
++        #if DEBUG
++        let result = status == VK.success ? surface.idleFailureForTesting ?? status : status
++        #else
++        let result = status
++        #endif
++        // Loss permits teardown, but no replacement surface may be attached to a lost device.
++        if result == VK.deviceLost { stopSubmissions() }
++        guard result == VK.success || result == VK.deviceLost else { return false }
++        surface.destroyAfterIdle(native: native)
++        if id == 0 { presenter = nil } else { extraPresenters.removeValue(forKey: id) }
++        return true
++    }
++
++    func closePresenters() {
++        for id in [UInt32(0)] + Array(extraPresenters.keys) where !detachSurface(id) {
++            stopSubmissions()
++            Task.detached { [self] in await removeSurface(id) }
+         }
+     }
+
+@@ -535,9 +575,10 @@ extension VulkanDevice: PresentationBackendDevice {
+             let commandBuffer = try acquireCommandBuffer(batch: &batch)
+             var begin = VkCommandBufferBeginInfo()
+             try vulkanCheck(withUnsafePointer(to: &begin) { f.beginCommandBuffer(commandBuffer, UnsafeRawPointer($0)) }, "presentation recording")
+-            func transition(from old: UInt32, to new: UInt32, access: UInt32) {
++            func transition(from old: UInt32, to new: UInt32, source: UInt32, destination: UInt32) {
+                 var barrier = VkImageMemoryBarrier()
+-                barrier.dstAccessMask = access
++                barrier.srcAccessMask = source
++                barrier.dstAccessMask = destination
+                 barrier.oldLayout = old
+                 barrier.newLayout = new
+                 barrier.image = image
+@@ -546,7 +587,7 @@ extension VulkanDevice: PresentationBackendDevice {
+                                          0, nil, 0, nil, 1, UnsafeRawPointer($0))
+                 }
+             }
+-            transition(from: VK.Image.layoutUndefined, to: VKPresent.layoutTransferDestination, access: VKPresent.accessTransferWrite)
++            transition(from: VK.Image.layoutUndefined, to: VKPresent.layoutTransferDestination, source: 0, destination: VKPresent.accessTransferWrite)
+             var region = VkImageBlit()
+             region.srcOffsets = (VkOffset3D(), VkOffset3D(x: Int32(sourceExtent.width), y: Int32(sourceExtent.height), z: 1))
+             region.dstOffsets = (VkOffset3D(), VkOffset3D(x: Int32(extent.width), y: Int32(extent.height), z: 1))
+@@ -554,14 +595,13 @@ extension VulkanDevice: PresentationBackendDevice {
+                 functions.cmdBlitImage(commandBuffer, sourceImage, VK.Image.layoutGeneral, image,
+                                        VKPresent.layoutTransferDestination, 1, UnsafeRawPointer($0), 0)
+             }
+-            transition(from: VKPresent.layoutTransferDestination, to: VKPresent.layoutPresentSource, access: 0)
++            transition(from: VKPresent.layoutTransferDestination, to: VKPresent.layoutPresentSource, source: VKPresent.accessTransferWrite, destination: 0)
+             try vulkanCheck(f.endCommandBuffer(commandBuffer), "presentation recording")
+             try submitBatch(&batch, waiting: acquire, signaling: renderDone)
+         } catch {
+             // The acquired image and semaphore were not consumed. Recreate them before another acquire.
+             presenter.invalidate()
+-            if case GPUError.deviceLost = error { terminal = true }
+-            releaseBatch(batch)
++            failedSubmission(batch, error: error)
+             throw error
+         }
+
+@@ -596,7 +636,7 @@ extension VulkanDevice: PresentationBackendDevice {
+             presenter.reportPresentationRetry(false)
+             return
+         }
+-        if result == VK.deviceLost { terminal = true }
++        if result == VK.deviceLost { stopSubmissions() }
+         try vulkanCheck(result, "presentation")
+     }
+ }
+diff --git a/Sources/SAGAVulkan/VulkanQueries.swift b/Sources/SAGAVulkan/VulkanQueries.swift
+index 769e50bd2d74a6e7b05c0ee0251979caefd6c679..a1cbd0990016bdc3e744bd8ddecb8fddc20e104c 100644
+--- a/Sources/SAGAVulkan/VulkanQueries.swift
++++ b/Sources/SAGAVulkan/VulkanQueries.swift
+@@ -65,6 +65,7 @@ extension VulkanDevice: QuerySetBackendDevice {
+     public func destroyQuerySet(id: ResourceID) async { destroyQuerySetNow(id: id) }
+
+     func destroyQuerySetNow(id: ResourceID) {
++        if !quarantine.isEmpty { deferredDestruction.append { $0.destroyQuerySetNow(id: id) }; return }
+         guard let state = querySets.removeValue(forKey: id) else { return }
+         native.g.destroyQueryPool(native.device, state.pool, nil)
+     }
+diff --git a/Sources/SAGAVulkan/VulkanRay.swift b/Sources/SAGAVulkan/VulkanRay.swift
+index b74028c9688567dd6df6ad4b32dba8aa305ba90c..81fb16fb39d237b4c24219bdd9789c8a2f73fa78 100644
+--- a/Sources/SAGAVulkan/VulkanRay.swift
++++ b/Sources/SAGAVulkan/VulkanRay.swift
+@@ -163,6 +163,7 @@ extension VulkanDevice {
+     public func destroyAccelerationStructure(id: ResourceID) async { destroyAccelerationStructureNow(id: id) }
+
+     func destroyAccelerationStructureNow(id: ResourceID) {
++        if !quarantine.isEmpty { deferredDestruction.append { $0.destroyAccelerationStructureNow(id: id) }; return }
+         guard let state = accelerationStructures.removeValue(forKey: id), let ray = native.ray else { return }
+         ray.destroy(native.device, state.handle, nil)
+         native.destroy(state.buffer)
+diff --git a/Sources/SAGAVulkan/VulkanRender.swift b/Sources/SAGAVulkan/VulkanRender.swift
+index 074305fceabc0c5f7f42b27cc13df3dd283345ef..fe2d53b0b055ca82aba40e059bcf4c966ebc707f 100644
+--- a/Sources/SAGAVulkan/VulkanRender.swift
++++ b/Sources/SAGAVulkan/VulkanRender.swift
+@@ -386,12 +386,6 @@ extension VulkanDevice: RenderBackendDevice {
+         var initView: UInt64 = 0, initPass: UInt64 = 0, initFramebuffer: UInt64 = 0
+         var initScratch: VulkanHostBuffer?
+         let blockCompressed = format.blockWidth > 1 || format.blockHeight > 1
+-        func releaseInit() {
+-            if initFramebuffer != 0 { g.destroyFramebuffer(device, initFramebuffer, nil) }
+-            if initPass != 0 { g.destroyRenderPass(device, initPass, nil) }
+-            if initView != 0 { g.destroyImageView(device, initView, nil) }
+-            if let initScratch { native.destroy(initScratch) }
+-        }
+         var zeroRegions: [VkBufferImageCopy] = []
+         if blockCompressed {
+             // Compressed images cannot be cleared; copy zero blocks into every mip and layer instead.
+@@ -478,20 +472,31 @@ extension VulkanDevice: RenderBackendDevice {
+                 }
+             }
+         } catch {
+-            if case GPUError.timeout = error { return }  // quarantined by runOneShot; the device is terminal
+-            releaseInit()
+-            g.destroyImage(device, image, nil)
+-            f.freeMemory(device, memory, nil)
++            let discard: (isolated VulkanDevice) -> Void = { [initFramebuffer, initPass, initView, initScratch, image, memory] owner in
++                owner.releaseImageInitialization(initFramebuffer, initPass, initView, initScratch)
++                owner.native.g.destroyImage(owner.native.device, image, nil)
++                owner.native.f.freeMemory(owner.native.device, memory, nil)
++            }
++            if quarantine.isEmpty { discard(self) }
++            else { deferredDestruction.append(discard) }
++            if case GPUError.timeout = error {
++                throw GPUError.deviceLost("Vulkan texture initialization timed out")
++            }
+             throw error
+         }
+-        releaseInit()
++        releaseImageInitialization(initFramebuffer, initPass, initView, initScratch)
+         textures[id] = Texture(descriptor: descriptor, format: format, image: image, memory: memory)
+     }
+
++    private func releaseImageInitialization(_ framebuffer: UInt64, _ pass: UInt64, _ view: UInt64, _ scratch: VulkanHostBuffer?) {
++        if framebuffer != 0 { native.g.destroyFramebuffer(native.device, framebuffer, nil) }
++        if pass != 0 { native.g.destroyRenderPass(native.device, pass, nil) }
++        if view != 0 { native.g.destroyImageView(native.device, view, nil) }
++        if let scratch { native.destroy(scratch) }
++    }
++
+     public func destroyTexture(id: ResourceID) async {
+-        guard let texture = textures.removeValue(forKey: id) else { return }
+-        native.g.destroyImage(native.device, texture.image, nil)
+-        native.f.freeMemory(native.device, texture.memory, nil)
++        destroyTextureNow(id: id)
+     }
+
+     // MARK: Render pipelines
+@@ -771,13 +776,7 @@ extension VulkanDevice: RenderBackendDevice {
+     }
+
+     public func destroyRenderPipeline(id: ResourceID) async {
+-        guard let state = renderPipelines.removeValue(forKey: id) else { return }
+-        let f = native.f
+-        f.destroyPipeline(native.device, state.pipeline, nil)
+-        native.g.destroyRenderPass(native.device, state.renderPass, nil)
+-        f.destroyPipelineLayout(native.device, state.layout, nil)
+-        state.setLayouts.forEach { f.destroyDescriptorSetLayout(native.device, $0, nil) }
+-        state.modules.forEach { f.destroyShaderModule(native.device, $0, nil) }
++        destroyRenderPipelineNow(id: id)
+     }
+
+     /// A single-subpass render pass with one color attachment that stays in GENERAL layout.
+@@ -1338,12 +1337,14 @@ extension VulkanDevice {
+
+ extension VulkanDevice {
+     func destroyTextureNow(id: ResourceID) {
++        if !quarantine.isEmpty { deferredDestruction.append { $0.destroyTextureNow(id: id) }; return }
+         guard let texture = textures.removeValue(forKey: id) else { return }
+         native.g.destroyImage(native.device, texture.image, nil)
+         native.f.freeMemory(native.device, texture.memory, nil)
+     }
+
+     func destroyRenderPipelineNow(id: ResourceID) {
++        if !quarantine.isEmpty { deferredDestruction.append { $0.destroyRenderPipelineNow(id: id) }; return }
+         guard let state = renderPipelines.removeValue(forKey: id) else { return }
+         let f = native.f
+         f.destroyPipeline(native.device, state.pipeline, nil)
+diff --git a/Sources/SAGAVulkan/VulkanReplay.swift b/Sources/SAGAVulkan/VulkanReplay.swift
+index e158be67d5edb7f4827893e851bf1030f57d8e13..ec0aa2390eab71852b60e59deb42a7469d4aad3e 100644
+--- a/Sources/SAGAVulkan/VulkanReplay.swift
++++ b/Sources/SAGAVulkan/VulkanReplay.swift
+@@ -83,12 +83,10 @@ extension VulkanDevice {
+         do {
+             try submitBatch(&recording.batch)
+         } catch {
+-            if case GPUError.deviceLost = error { terminal = true }
+-            pendingDispatchRecording = nil
+-            releaseBatch(recording.batch)
++            failedSubmission(recording.batch, error: error, recording: true)
+             throw error
+         }
+-        try await waitForBatch(recording.batch)
++        try await waitForBatch(recording.batch, recording: true)
+         finishDispatchRecording(recording)
+     }
+
+@@ -133,9 +131,12 @@ extension VulkanDevice {
+         try withUnsafePointer(to: &commandBuffer) { buffer in
+             submit.pCommandBuffers = buffer
+             func submitToQueue() throws {
+-                try vulkanCheck(withUnsafePointer(to: &submit) {
++                let result = withUnsafePointer(to: &submit) {
+                     f.queueSubmit(native.queue, 1, UnsafeRawPointer($0), fence)
+-                }, "queue submission")
++                }
++                // A lost-device result at vkQueueSubmit can still leave this command buffer pending.
++                batch.lostDuringQueueSubmit = result == VK.deviceLost
++                try vulkanCheck(result, "queue submission")
+             }
+             if waitSemaphore == 0, signalSemaphore == 0 {
+                 try submitToQueue()
+@@ -160,15 +161,16 @@ extension VulkanDevice {
+         }
+     }
+
+-    func waitForBatch(_ batch: PendingBatch) async throws {
++    func waitForBatch(_ batch: PendingBatch, pipelined: Bool = false, recording: Bool = false) async throws {
+         do {
+-            try await waitForFence(batch.fence)
++            #if DEBUG
++            if let error = fenceFailureForTesting { throw error }
++            #endif
++            try await waitForFence(batch.fence, pipelined: pipelined)
+         } catch {
+-            terminal = true
+-            discardIdleDispatchRecording()
+-            // The GPU may still own the batch and the pending recording's retired dependencies.
+-            quarantine.append(batch)
+-            throw error
++            quarantineSubmission(batch, pipelined: pipelined, recording: recording)
++            if case GPUError.timeout = error { throw error }
++            throw GPUError.deviceLost("Vulkan fence wait failed: \(error)")
+         }
+     }
+
+@@ -185,8 +187,7 @@ extension VulkanDevice {
+             try vulkanCheck(native.f.endCommandBuffer(commandBuffer), "command recording")
+             try submitBatch(&batch)
+         } catch {
+-            if case GPUError.deviceLost = error { terminal = true }
+-            releaseBatch(batch)
++            failedSubmission(batch, error: error)
+             throw error
+         }
+         try await waitForBatch(batch)
+diff --git a/Sources/SAGAVulkan/VulkanRetirement.swift b/Sources/SAGAVulkan/VulkanRetirement.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..420c48eeccf10dd9e7e9d4c711bb8f5f8433137e
+--- /dev/null
++++ b/Sources/SAGAVulkan/VulkanRetirement.swift
+@@ -0,0 +1,85 @@
++import SAGATypes
++
++extension VulkanDevice {
++    /// A failed wait ends the caller's deadline. It does not end native ownership.
++    struct QuarantinedSubmission {
++        let batch: PendingBatch
++        let pipelined: Bool
++        let recording: PendingDispatchRecording?
++    }
++
++    func finishSubmission(fence: UInt64) {
++        submissions.retired(fence: fence)
++        wakeSubmissionWaiters()
++    }
++
++    func stopSubmissions() {
++        terminal = true
++        wakeSubmissionWaiters()
++    }
++
++    private func wakeSubmissionWaiters() {
++        // A resumed job can turn out to be empty, fail validation, or use mapped writes.
++        // Let every waiter recheck capacity so none depends on that job submitting a fence.
++        let waiters = submissionWaiters
++        submissionWaiters.removeAll()
++        for waiter in waiters { waiter.resume() }
++    }
++
++    /// Recording and allocation errors leave no pending commands. A lost device reported by
++    /// vkQueueSubmit itself is different: keep the actual fence and all its dependencies.
++    func failedSubmission(_ batch: PendingBatch, error: any Error, recording: Bool = false) {
++        if batch.lostDuringQueueSubmit {
++            quarantineSubmission(batch, pipelined: false, recording: recording)
++            return
++        }
++        if case GPUError.deviceLost = error { stopSubmissions() }
++        if recording { pendingDispatchRecording = nil }
++        releaseBatch(batch)
++    }
++
++    func quarantineSubmission(_ batch: PendingBatch, pipelined: Bool, recording: Bool) {
++        stopSubmissions()
++        discardIdleDispatchRecording()
++        let startMonitor = quarantine.isEmpty
++        quarantine[batch.fence] = QuarantinedSubmission(
++            batch: batch, pipelined: pipelined, recording: recording ? pendingDispatchRecording : nil
++        )
++        if recording { pendingDispatchRecording = nil }
++        if startMonitor {
++            // Deliberately retain this actor and its driver until real retirement, independently
++            // of ticket cancellation and close(). No thread blocks on a stalled or broken driver.
++            Task.detached { [self] in await monitorFailedSubmissions() }
++        }
++    }
++
++    private func monitorFailedSubmissions() async {
++        #if DEBUG
++        await beforeFencePollForTesting?()
++        #endif
++        while !quarantine.isEmpty {
++            for fence in Array(quarantine.keys) {
++                let result = native.f.getFenceStatus(native.device, fence)
++                // Vulkan's lost-device rules treat DEVICE_LOST as completed for native ownership.
++                // Out-of-memory, NOT_READY and all other failures provide no such guarantee.
++                guard result == VK.success || result == VK.deviceLost,
++                      let pending = quarantine.removeValue(forKey: fence) else { continue }
++                if pending.pipelined { finishSubmission(fence: fence) }
++                releaseBatch(pending.batch)
++                if let recording = pending.recording {
++                    recording.retiredBuffers.forEach { native.destroy($0) }
++                    recording.retiredPipelines.forEach { destroyHelper($0) }
++                }
++                #if DEBUG
++                quarantinedReleasesForTesting += 1
++                #endif
++            }
++            if !quarantine.isEmpty { try? await Task.sleep(for: .milliseconds(10)) }
++        }
++        // Failure is terminal. Core may already have retired any IDs and closed the owner.
++        // Shared resources must outlive the last quarantined batch, even in a different list.
++        let releases = deferredDestruction
++        deferredDestruction.removeAll()
++        for release in releases { release(self) }
++    }
++}
+diff --git a/Sources/SAGAVulkan/VulkanSubmissionWindow.swift b/Sources/SAGAVulkan/VulkanSubmissionWindow.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..09431644b9fa9775f2bc0f6022759ea8ffb23b59
+--- /dev/null
++++ b/Sources/SAGAVulkan/VulkanSubmissionWindow.swift
+@@ -0,0 +1,46 @@
++import SAGATypes
++#if os(Windows)
++import WinSDK
++#endif
++
++/// Resources pinned by native submissions that have not yet retired. SAGACore holds the actual
++/// lifetime pins, including the underlying resources of views, until the backend returns.
++struct VulkanSubmissionWindow {
++    static var requested: Bool {
++        #if os(Windows)
++        var value = [UInt16](repeating: 0, count: 2)
++        let length = "SAGA_VULKAN_PIPELINING".withCString(encodedAs: UTF16.self) {
++            GetEnvironmentVariableW($0, &value, UInt32(value.count))
++        }
++        return length == 1 && value[0] == 0x31
++        #else
++        false
++        #endif
++    }
++
++    // Keep a small bound on simultaneously live command pools, staging allocations and fence waits.
++    static let limit = 4
++    private var pins: [UInt64: [ResourceID]] = [:]
++    var isFull: Bool { pins.count >= Self.limit }
++
++    mutating func submitted(fence: UInt64, resources: [ResourceID]) {
++        precondition(!isFull && pins[fence] == nil)
++        pins[fence] = resources
++    }
++
++    mutating func retired(fence: UInt64) {
++        let removed = pins.removeValue(forKey: fence)
++        precondition(removed != nil)
++    }
++
++    /// Upload-only jobs may write coherent memory directly only when no earlier batch can
++    /// still read or write it. Buffers have dedicated allocations and pinned IDs cannot be reused.
++    /// One conflict routes the *entire* list through staging, preserving overlapping writes.
++    func canMapUploads(_ list: CommandList) -> Bool {
++        let commands = list.legacyCommands
++        return !commands.isEmpty && commands.count == list.count && commands.allSatisfy {
++            guard case .writeBytes(let id, _, _, _, _) = $0 else { return false }
++            return !pins.values.contains { $0.contains(id) }
++        }
++    }
++}
+diff --git a/Tests/SAGAFoundationTests/CommandTests.swift b/Tests/SAGAFoundationTests/CommandTests.swift
+index 60e3c87a3fd3626a80c67ab187427d0fe7005dd8..c5e575cbbc4e9c5cd12b7b5d2950cae82763c825 100644
+--- a/Tests/SAGAFoundationTests/CommandTests.swift
++++ b/Tests/SAGAFoundationTests/CommandTests.swift
+@@ -25,6 +25,8 @@ actor CommandTestBackend: CommandBackendDevice {
+ }
+
+ private actor PipelinedCommandTestBackend: PipelinedCommandBackendDevice {
++    nonisolated let supportsPipelinedCommands: Bool
++    init(pipelined: Bool = true) { supportsPipelinedCommands = pipelined }
+     nonisolated let capabilities = try! DeviceCapabilities(maxBufferSize: 1024)
+     let firstRetirement = Gate()
+     let secondAdmission = Gate()
+@@ -35,7 +37,10 @@ private actor PipelinedCommandTestBackend: PipelinedCommandBackendDevice {
+     func allocateBuffer(id: ResourceID, descriptor: BufferDescriptor) {}
+     func destroyBuffer(id: ResourceID) { destroyed.append(id) }
+     func submit(_ submission: Submission) { serialSubmissions.append(submission.sequence) }
+-    func submitCommands(_ submission: Submission, commands: [BufferCommand]) async throws -> [[UInt32]] { [] }
++    func submitCommands(_ submission: Submission, commands: [BufferCommand]) async throws -> [[UInt32]] {
++        serialSubmissions.append(submission.sequence)
++        return []
++    }
+
+     func submitCommandList(
+         _ submission: Submission, list: CommandList, onSubmitted: @escaping @Sendable () -> Void
+@@ -51,6 +56,18 @@ private actor PipelinedCommandTestBackend: PipelinedCommandBackendDevice {
+     }
+ }
+
++@Test func pipelinedCommandsOptOutUsesSerialBackend() async throws {
++    let backend = PipelinedCommandTestBackend(pipelined: false)
++    let device = try await Device.make(backend: backend)
++    let destination = try await device.createBuffer(.init(size: 4, usage: [.copyDestination]))
++    let ticket = try await device.writeBuffer(destination, bytes: [1, 0, 0, 0])
++    await backend.firstRetirement.release()
++    _ = try await ticket.wait()
++    #expect(await backend.submitted.isEmpty)
++    #expect(await backend.serialSubmissions == [ticket.sequence])
++    await device.close()
++}
++
+ @Test(.timeLimit(.minutes(1)))
+ func pipelinedCommandsAdmitTheirSuccessorsWhileKeepingRetirementInOrder() async throws {
+     let backend = PipelinedCommandTestBackend()
+diff --git a/Tests/SAGAFoundationTests/VulkanComputeTests.swift b/Tests/SAGAFoundationTests/VulkanComputeTests.swift
+index 7fed194b178cea54039b244a404628a89672b55c..3f9be5e79ebf44524e7e69045c308bae410b29ee 100644
+--- a/Tests/SAGAFoundationTests/VulkanComputeTests.swift
++++ b/Tests/SAGAFoundationTests/VulkanComputeTests.swift
+@@ -27,6 +27,89 @@ private let program = """
+ private let sourceSlot = ComputeBindingSlot(binding: 1)
+ private let destinationSlot = ComputeBindingSlot(binding: 3)
+
++#if DEBUG
++private extension VulkanDevice {
++    var hasRetiredUpload: Bool { !idleStaging.isEmpty }
++
++    func holdRetirement(_ hook: @escaping @Sendable () async -> Void) {
++        beforeFenceWaitForTesting = hook
++    }
++}
++
++private actor VulkanAdmissionProbe {
++    let resume = Gate()
++    private(set) var count = 0
++
++    func reachedFence() async {
++        count += 1
++        await resume.wait()
++    }
++}
++#endif
++
++@Test(.enabled(if: vulkanAvailable), .gpuExclusive, .timeLimit(.minutes(1)))
++func vulkanPipelinedCommandsPreserveDispatchSnapshotsAndRetirement() async throws {
++    let adapter = try #require(VulkanBackend.requestAdapter())
++    let backend = try VulkanDevice(adapter: adapter, timeout: .seconds(10), pipelineCommands: true)
++    let device = try await Device.make(backend: backend)
++    #if DEBUG
++    let probe = VulkanAdmissionProbe()
++    #endif
++    do {
++        let shader = try IndependentShaderCompiler().compileCompute(.wgsl(program), to: .spirv)
++        let pipeline = try await device.createComputePipeline(shader)
++        let input = try await device.createBuffer(.init(size: 16, usage: [.storage, .copyDestination]))
++        let output = try await device.createBuffer(.init(size: 16, usage: [.storage, .copySource]))
++        let readback = try await device.createBuffer(.init(size: 16, usage: [.copyDestination, .mapRead]))
++        #if DEBUG
++        // Hold four real submissions before their fence waits, independent of how fast the GPU is.
++        await backend.holdRetirement { await probe.reachedFence() }
++        #endif
++        var tickets: [(CommandTicket, CommandTicket, CommandTicket)] = []
++        for value in UInt8(1)...32 {
++            let upload = try await device.writeBuffer(input, bytes: Array(repeating: [value, 0, 0, 0], count: 4).flatMap { $0 })
++            let dispatch = try await device.submitCommands([
++                .dispatchCompute(pipeline: pipeline, bindings: [sourceSlot: input, destinationSlot: output], workgroups: .init(x: 1)),
++            ])
++            let snapshot = try await device.submitCommands([
++                .copy(source: output, destination: readback), .read(buffer: readback, byteCount: 16),
++            ])
++            tickets.append((upload, dispatch, snapshot))
++        }
++        try await device.destroyBuffer(input)
++        #if DEBUG
++        let clock = ContinuousClock()
++        let deadline = clock.now + .seconds(5)
++        while await probe.count < VulkanSubmissionWindow.limit, clock.now < deadline {
++            try await Task.sleep(for: .milliseconds(1))
++        }
++        // Even a fast adapter must admit multiple submissions before retiring the first.
++        #expect(await probe.count == VulkanSubmissionWindow.limit)
++        #expect(await backend.resourceCountsForTesting().buffers == 3)
++        await probe.resume.release()
++        #endif
++        for (index, group) in tickets.enumerated() {
++            #expect(try await group.0.wait().isEmpty)
++            #expect(try await group.1.wait().isEmpty)
++            #expect(try await group.2.wait() == [Array(repeating: UInt32(index + 1) * 3 + 7, count: 4)])
++        }
++        #if DEBUG
++        // Only the upload-only jobs can allocate staging in this stream. An earlier dispatch
++        // pinned the destination while its retirement was held, forcing a staged upload.
++        #expect(await backend.hasRetiredUpload)
++        #endif
++        #expect(await backend.resourceCountsForTesting().buffers == 2)
++    } catch {
++        #if DEBUG
++        await probe.resume.release()
++        #endif
++        await device.close()
++        throw error
++    }
++    await device.close()
++    #expect(await backend.resourceCountsForTesting().buffers == 0)
++}
++
+ @Test(.enabled(if: vulkanAvailable), .gpuExclusive) func vulkanAdapterReportsUsableLimits() throws {
+     let adapter = try #require(VulkanBackend.requestAdapter())
+     #expect(!adapter.name.isEmpty)
+@@ -862,6 +945,100 @@ enum Win32TestPresentation: CaseIterable {
+     case primary, latest, uncapped
+ }
+
++#if DEBUG
++private extension VulkanDevice {
++    func failWindowFence(until gate: Gate) {
++        fenceFailureForTesting = .timeout
++        beforeFencePollForTesting = { await gate.wait() }
++    }
++
++    var pendingDisposals: Int { deferredDestruction.count }
++    var hasWindow: Bool { presenter != nil }
++    func failSurfaceIdle(_ result: VkResult?) { presenter?.idleFailureForTesting = result }
++}
++
++private actor WindowLease {
++    private(set) var released = false
++    func release() { released = true }
++}
++
++@Test(.enabled(if: vulkanAvailable), .gpuExclusive, .timeLimit(.minutes(1)), arguments: [false, true])
++func vulkanSurfaceIdleErrorsRejectReplacementWindows(outOfMemory: Bool) async throws {
++    let window = TestWindow()
++    defer { window.close() }
++    try #require(window.handle != nil)
++    let target = VulkanSurfaceTarget.win32(hinstance: UInt(bitPattern: GetModuleHandleW(nil)), hwnd: UInt(bitPattern: window.handle))
++    let backend: VulkanDevice
++    do { backend = try VulkanBackend.makeDevice(surface: target) }
++    catch GPUError.unsupported { return }
++    let device = try await Device.make(backend: backend)
++    await backend.failSurfaceIdle(outOfMemory ? VK.outOfHostMemory : VK.deviceLost)
++    let lease = WindowLease()
++    let removal = Task {
++        await backend.removeSurface(0)
++        await lease.release()
++    }
++    if outOfMemory {
++        let clock = ContinuousClock()
++        let deadline = clock.now + .seconds(5)
++        while await !backend.terminal, clock.now < deadline { await Task.yield() }
++        #expect(await backend.terminal)
++        #expect(await backend.hasWindow)
++        #expect(await !lease.released)
++        await backend.failSurfaceIdle(nil)
++    }
++    await removal.value
++    #expect(await backend.terminal)
++    #expect(await !backend.hasWindow)
++    #expect(await lease.released)
++    await #expect(throws: GPUError.self) { try await backend.addSurface(target) }
++    await device.close()
++}
++
++@Test(.enabled(if: vulkanAvailable), .gpuExclusive, .timeLimit(.minutes(1)))
++func vulkanSurfaceRemovalKeepsWindowLeaseThroughFailedFenceAndClose() async throws {
++    let window = TestWindow()
++    defer { window.close() }
++    try #require(window.handle != nil)
++    let target = VulkanSurfaceTarget.win32(hinstance: UInt(bitPattern: GetModuleHandleW(nil)), hwnd: UInt(bitPattern: window.handle))
++    let backend: VulkanDevice
++    do { backend = try VulkanBackend.makeDevice(surface: target) }
++    catch GPUError.unsupported { return }
++    let device = try await Device.make(backend: backend)
++    let gate = Gate()
++    let lease = WindowLease()
++    do {
++        let buffer = try await device.createBuffer(.init(size: 16, usage: [.copyDestination]))
++        await backend.failWindowFence(until: gate)
++        let ticket = try await device.submitCommands([.clearBuffer(buffer: buffer)])
++        await #expect(throws: GPUError.self) { try await ticket.wait() }
++        await #expect(throws: GPUError.self) { try await backend.addSurface(target) }
++        let previous = await backend.pendingDisposals
++        let removal = Task {
++            await backend.removeSurface(0)
++            await lease.release()
++        }
++        let clock = ContinuousClock()
++        let deadline = clock.now + .seconds(5)
++        while await backend.pendingDisposals == previous, clock.now < deadline {
++            try await Task.sleep(for: .milliseconds(2))
++        }
++        #expect(await backend.pendingDisposals > previous)
++        await device.close()
++        #expect(await backend.hasWindow)
++        #expect(await !lease.released)
++        await gate.release()
++        await removal.value
++        #expect(await !backend.hasWindow)
++        #expect(await lease.released)
++    } catch {
++        await gate.release()
++        await device.close()
++        throw error
++    }
++}
++#endif
++
+ @Test(.enabled(if: vulkanAvailable), .gpuExclusive, arguments: Win32TestPresentation.allCases)
+ func vulkanPresentsToAWin32WindowAndRebuildsItsSwapchain(presentation: Win32TestPresentation) async throws {
+     let window = TestWindow()
+diff --git a/Tests/SAGAFoundationTests/VulkanRetirementTests.swift b/Tests/SAGAFoundationTests/VulkanRetirementTests.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..730ade8f43eac2ab8ec8331e52547c5f23ec7bc3
+--- /dev/null
++++ b/Tests/SAGAFoundationTests/VulkanRetirementTests.swift
+@@ -0,0 +1,176 @@
++#if DEBUG && (os(Windows) || os(Linux) || os(Android))
++import SAGACore
++import SAGATypes
++import SAGACompiler
++@testable import SAGAVulkan
++import Testing
++
++private actor HeldVulkanFences {
++    let resume = Gate()
++    private(set) var count = 0
++
++    func hold() async {
++        count += 1
++        await resume.wait()
++    }
++}
++
++private extension VulkanDevice {
++    func injectFailure(_ error: GPUError, poll: Gate, fences: HeldVulkanFences? = nil) {
++        fenceFailureForTesting = error
++        beforeFencePollForTesting = { await poll.wait() }
++        if let fences { beforeFenceWaitForTesting = { await fences.hold() } }
++    }
++
++    func holdFences(_ fences: HeldVulkanFences) {
++        beforeFenceWaitForTesting = { await fences.hold() }
++    }
++
++    var windowHeld: Bool { submissions.isFull && !submissionWaiters.isEmpty }
++    var retainedNativeResources: Bool { !buffers.isEmpty && !textures.isEmpty && !renderPipelines.isEmpty }
++    var drawValidatorHandle: UInt64? { cachedDrawValidator?.pipeline }
++    var hasReusableRecording: Bool { idleDispatchRecording != nil }
++    var pendingReleaseCount: Int { quarantine.count }
++    var drained: Bool {
++        quarantine.isEmpty && deferredDestruction.isEmpty && submissionWaiters.isEmpty &&
++        pendingDispatchRecording == nil && buffers.isEmpty && textures.isEmpty &&
++        pipelines.isEmpty && renderPipelines.isEmpty
++    }
++}
++
++private func waitUntil(_ condition: () async -> Bool) async throws -> Bool {
++    let clock = ContinuousClock()
++    let deadline = clock.now + .seconds(5)
++    while clock.now < deadline {
++        if await condition() { return true }
++        try await Task.sleep(for: .milliseconds(2))
++    }
++    return false
++}
++
++private func constantRenderPipeline(_ device: Device) async throws -> RenderPipeline {
++    let compiler = IndependentShaderCompiler()
++    let source = """
++        @vertex fn vs() -> @builtin(position) vec4f { return vec4f(0, 0, 0, 1); }
++        @fragment fn fs() -> @location(0) vec4f { return vec4f(1, 0, 0, 1); }
++        """
++    let vertex = try compiler.compileRenderStage(.wgsl(source), entryPoint: "vs", to: .spirv)
++    let fragment = try compiler.compileRenderStage(.wgsl(source), entryPoint: "fs", to: .spirv)
++    return try await device.createRenderPipeline(vertex: vertex, fragment: fragment, colorFormat: .rgba8Unorm)
++}
++
++@Test(.enabled(if: VulkanBackend.requestAdapter() != nil), .gpuExclusive, .timeLimit(.minutes(1)),
++      arguments: [GPUError.timeout, GPUError.outOfMemory])
++func vulkanFailedWaitRetainsResourcesUntilPhysicalRetirement(error: GPUError) async throws {
++    let adapter = try #require(VulkanBackend.requestAdapter())
++    let backend = try VulkanDevice(adapter: adapter, timeout: .seconds(10), pipelineCommands: true)
++    let device = try await Device.make(backend: backend)
++    let poll = Gate()
++    let fences = HeldVulkanFences()
++    do {
++        let target = try await device.createTexture(.init(width: 8, height: 8, format: .rgba8Unorm, usage: [.renderAttachment]))
++        let pipeline = try await constantRenderPipeline(device)
++        let buffer = try await device.createBuffer(.init(size: 16, usage: [.copyDestination]))
++        await backend.injectFailure(error, poll: poll, fences: fences)
++        var tickets: [CommandTicket] = []
++        for _ in 0...VulkanSubmissionWindow.limit {
++            tickets.append(try await device.submitCommands([
++                .clearBuffer(buffer: buffer),
++                .render(pipeline: pipeline, target: target, colorLoad: .load, vertexCount: 3),
++            ]))
++        }
++        try await device.destroyBuffer(buffer)
++        try await device.destroyTexture(target)
++        #expect(try await waitUntil { await backend.windowHeld })
++        await fences.resume.release()
++        for ticket in tickets {
++            await #expect(throws: GPUError.self) { try await ticket.wait() }
++        }
++        await device.close()
++        #expect(await backend.pendingReleaseCount == VulkanSubmissionWindow.limit)
++        #expect(await backend.retainedNativeResources)
++        #expect(await backend.quarantinedReleasesForTesting == 0)
++        await poll.release()
++        #expect(try await waitUntil { await backend.drained })
++        #expect(await backend.quarantinedReleasesForTesting == VulkanSubmissionWindow.limit)
++    } catch {
++        await fences.resume.release()
++        await poll.release()
++        await device.close()
++        throw error
++    }
++}
++
++@Test(.enabled(if: VulkanBackend.requestAdapter() != nil), .gpuExclusive, .timeLimit(.minutes(1)))
++func vulkanFailedInitializationNeverPublishesAnImage() async throws {
++    let backend = try VulkanBackend.makeDevice()
++    let device = try await Device.make(backend: backend)
++    let poll = Gate()
++    await backend.injectFailure(.timeout, poll: poll)
++    await #expect(throws: GPUError.self) {
++        try await device.createTexture(.init(width: 8, height: 8, format: .rgba8Unorm, usage: [.renderAttachment]))
++    }
++    await device.close()
++    #expect(await backend.pendingReleaseCount == 1)
++    await poll.release()
++    #expect(try await waitUntil { await backend.drained })
++    #expect(await backend.quarantinedReleasesForTesting == 1)
++}
++
++@Test(.enabled(if: VulkanBackend.requestAdapter() != nil), .gpuExclusive, .timeLimit(.minutes(1)))
++func vulkanFailedReplayKeepsTheRecordingUntilItsFenceSignals() async throws {
++    let backend = try VulkanBackend.makeDevice()
++    let device = try await Device.make(backend: backend)
++    let poll = Gate()
++    do {
++        let shader = try IndependentShaderCompiler().compileCompute(.wgsl("@compute @workgroup_size(1) fn cs() {}"), to: .spirv)
++        let pipeline = try await device.createComputePipeline(shader)
++        let dispatch = BufferCommand.dispatchCompute(pipeline: pipeline, bindings: [:], workgroups: .init(x: 1))
++        let list = CommandList([dispatch, dispatch])
++        _ = try await device.submit(list).wait()
++        #expect(await backend.hasReusableRecording)
++        await backend.injectFailure(.timeout, poll: poll)
++        let replay = try await device.submit(list)
++        await #expect(throws: GPUError.self) { try await replay.wait() }
++        await device.close()
++        #expect(await backend.pendingReleaseCount == 1)
++        await poll.release()
++        #expect(try await waitUntil { await backend.drained })
++        #expect(await backend.quarantinedReleasesForTesting == 1)
++    } catch {
++        await poll.release()
++        await device.close()
++        throw error
++    }
++}
++
++@Test(.enabled(if: VulkanBackend.requestAdapter() != nil), .gpuExclusive, .timeLimit(.minutes(1)))
++func vulkanIndirectDrawPublishesValidatorBeforeRetirement() async throws {
++    let adapter = try #require(VulkanBackend.requestAdapter())
++    let backend = try VulkanDevice(adapter: adapter, timeout: .seconds(10), pipelineCommands: true)
++    let device = try await Device.make(backend: backend)
++    let fences = HeldVulkanFences()
++    do {
++        let target = try await device.createTexture(.init(width: 8, height: 8, format: .rgba8Unorm, usage: [.renderAttachment]))
++        let pipeline = try await constantRenderPipeline(device)
++        let arguments = try await device.createBuffer(.init(size: 16, usage: [.indirect, .copyDestination]))
++        await backend.holdFences(fences)
++        let first = try await device.submitCommands([.clearBuffer(buffer: arguments)])
++        let draw = BufferCommand.renderIndirect(pipeline: pipeline, target: target, colorLoad: .load, indirectBuffer: arguments)
++        let second = try await device.submitCommands([draw])
++        #expect(try await waitUntil { await fences.count == 2 })
++        let handle = try #require(await backend.drawValidatorHandle)
++        await fences.resume.release()
++        _ = try await first.wait()
++        _ = try await second.wait()
++        #expect(await backend.drawValidatorHandle == handle)
++        _ = try await device.submitCommands([draw]).wait()
++        #expect(await backend.drawValidatorHandle == handle)
++    } catch {
++        await fences.resume.release()
++        await device.close()
++        throw error
++    }
++    await device.close()
++}
++#endif
+diff --git a/Tests/SAGAFoundationTests/VulkanSubmissionWindowTests.swift b/Tests/SAGAFoundationTests/VulkanSubmissionWindowTests.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..094796d93ee22d256067ff1ac069e1f5db4aaa8d
+--- /dev/null
++++ b/Tests/SAGAFoundationTests/VulkanSubmissionWindowTests.swift
+@@ -0,0 +1,38 @@
++import SAGATypes
++@testable import SAGAVulkan
++import Testing
++
++@Test func submissionWindowChecksAllWritesBeforeMappingAnyBuffer() {
++    var window = VulkanSubmissionWindow()
++    let a = ResourceID(device: 1, serial: 1)
++    let b = ResourceID(device: 1, serial: 2)
++    let c = ResourceID(device: 2, serial: 2)
++    func writes(_ ids: [ResourceID]) -> CommandList {
++        CommandList(ids.map { .writeBytes(buffer: $0, offset: 0, bytes: [1, 2, 3, 4]) })
++    }
++    #expect(!window.canMapUploads(CommandList([])))
++    #expect(!window.canMapUploads(CommandList([.copy(source: a, destination: b)])))
++    #expect(window.canMapUploads(writes([a, b, b])))
++    window.submitted(fence: 10, resources: [b])
++    window.submitted(fence: 11, resources: [a, b])
++    #expect(window.canMapUploads(writes([c])))
++    #expect(!window.canMapUploads(writes([c, c, b])))
++    window.retired(fence: 11)
++    #expect(window.canMapUploads(writes([a])))
++    #expect(!window.canMapUploads(writes([a, b])))
++    window.retired(fence: 10)
++    #expect(window.canMapUploads(writes([a, b])))
++}
++
++@Test func submissionWindowBoundsWorkAndReusesRetiredFences() {
++    var window = VulkanSubmissionWindow()
++    for fence in 1...VulkanSubmissionWindow.limit {
++        #expect(!window.isFull)
++        window.submitted(fence: UInt64(fence), resources: [])
++    }
++    #expect(window.isFull)
++    window.retired(fence: 2)
++    #expect(!window.isFull)
++    window.submitted(fence: 2, resources: [])
++    #expect(window.isFull)
++}
+diff --git a/docs/runtime-policy.json b/docs/runtime-policy.json
+index 7a57c7c532e42790e5d67eae1368472ce50d68f4..bfeeeac9a9ff3af001d110c3ef83fbe8a7d47b67 100644
+--- a/docs/runtime-policy.json
++++ b/docs/runtime-policy.json
+@@ -370,21 +370,21 @@
+       "reason": "Windows COM/DXC/DXGI ABI boundary per native-backends ADR; raw pointers are confined to this backend. Hash records existing unchecked ownership; this policy is not a concurrency-safety proof."
+     },
+     "Sources/SAGAVulkan/VulkanDevice.swift": {
+-      "sha256": "fb239cad87d3dec5c3f8e2e1bc105098308626819103a12476efb98538e8a1f3",
++      "sha256": "89db6f69237da19a861154fb8593d3a37e0694cf0ade39ab566f38794db490d8",
+       "patterns": [
+         "unsafeBitCast\\b"
+       ],
+       "reason": "System Vulkan entry points resolved at runtime and cast to typed C ABI, per add-vulkan-and-direct3d-native-backends ADR; not a shader compiler bridge."
+     },
+     "Sources/SAGAVulkan/VulkanPresentation.swift": {
+-      "sha256": "293e6910cfbc87cc9d3ec57893eb17ab13eab40056be5572727ce4de68532ffd",
++      "sha256": "b64ea17371dc8ce3ed743e7a3495328269a4523a041e428e967d01f7bd2b9eb9",
+       "patterns": [
+         "unsafeBitCast\\b"
+       ],
+       "reason": "System Vulkan entry points resolved at runtime and cast to typed C ABI, per add-vulkan-and-direct3d-native-backends ADR; not a shader compiler bridge."
+     },
+     "Sources/SAGAVulkan/VulkanRay.swift": {
+-      "sha256": "cb056865b34862f2e3a93f99e021b924403a5d1410d9b3a74678dc17ae613130",
++      "sha256": "3234ead0fc6f463354f17ccfc378c38cfbc564e955b973d88bcc778c88d57eb1",
+       "patterns": [
+         "unsafeBitCast\\b"
+       ],
+@@ -443,7 +443,7 @@
+       "reason": "Linux-only real Xlib/Wayland presentation fixture uses system dynamic entry points and synchronous registry callback state; not linked into the runtime product."
+     },
+     "Tests/SAGAFoundationTests/VulkanComputeTests.swift": {
+-      "sha256": "804504a17f57ccd8fa15bf0322d83fe9216b7546355d8b5e71b95737bc3d6529",
++      "sha256": "9ce94038b76b8bd5ce54c4407c84245654cde95fba0a20fec84faab931d2c43a",
+       "patterns": [
+         "@unchecked\\s+Sendable"
+       ],
