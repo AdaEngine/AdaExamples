@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "specularLevels": 6,
+  "brdf": {
+    "file": "brdf.rgba16f",
+    "width": 96,
+    "height": 96
+  },
+  "irradiance": {
+    "file": "irradiance.rgba16f",
+    "width": 48,
+    "height": 24
+  },
+  "specular": {
+    "file": "specular.rgba16f",
+    "width": 192,
+    "height": 576
+  }
+}

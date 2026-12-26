@@ -28,6 +28,16 @@
   ],
   "items": [
     {
+      "id": "zerg-rush",
+      "kind": "sample",
+      "title": "Zerg Rush",
+      "description": "Time your shots to the drums in a 3D foundry. Fight four waves or try endless survival on Windows with Vulkan.",
+      "path": "Samples/ZergRush",
+      "preview": "Assets/Previews/zerg-rush.png",
+      "archive": "ZergRush.zip",
+      "tags": ["Swift", "3D", "Shooter", "Audio", "Animation", "Lighting", "Input", "UI", "Desktop"]
+    },
+    {
       "id": "fold",
       "kind": "sample",
       "title": "Fold",
